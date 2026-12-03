@@ -1,14 +1,33 @@
-# Python / uv
+# Python and uv environments / caches
 __pycache__/
-*.py[oc]
+*.py[cod]
 .venv/
+.uv/
 
-# Rust build artifacts
-codec/target/
+# Rust build output (root codec and nested player core)
+**/target/
 
-# Local user config & generated audio
-config.json
-output/
+# Flutter / Dart generated files and local IDE state
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/build/
+**/.idea/
+**/*.iml
+**/local.properties
+**/.packages
+**/.pub-cache/
+**/.pub/
+**/coverage/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local settings and generated audio
+/config.json
+/output/
 *.calf
 *.wav
 *.mp3

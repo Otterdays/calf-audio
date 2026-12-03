@@ -1,0 +1,12 @@
+[package]
+name = "calf_core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+calf-codec = { path = "../../codec" }
+libc = "0.2"
+cpal = "0.15"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]

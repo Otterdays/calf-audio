@@ -22,6 +22,7 @@ pub fn read_wav<P: AsRef<Path>>(path: P) -> Result<WavData, String> {
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
     let mut bits_per_sample = 0u16;
+    let mut have_fmt = false;
     let mut data_bytes: Option<Vec<u8>> = None;
 
     loop {
@@ -35,6 +36,10 @@ pub fn read_wav<P: AsRef<Path>>(path: P) -> Result<WavData, String> {
         if id == b"fmt " {
             let mut fmt = vec![0u8; size];
             r.read_exact(&mut fmt).map_err(|e| format!("Failed reading fmt chunk: {e}"))?;
+            if size & 1 != 0 {
+                let mut pad = [0u8; 1];
+                let _ = r.read_exact(&mut pad);
+            }
             if fmt.len() < 16 {
                 return Err("Truncated fmt chunk".into());
             }
@@ -42,11 +47,21 @@ pub fn read_wav<P: AsRef<Path>>(path: P) -> Result<WavData, String> {
             channels = u16::from_le_bytes([fmt[2], fmt[3]]);
             sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
             bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+            have_fmt = true;
+            if data_bytes.is_some() {
+                break;
+            }
         } else if id == b"data" {
             let mut data = vec![0u8; size];
             r.read_exact(&mut data).map_err(|e| format!("Failed reading data chunk: {e}"))?;
+            if size & 1 != 0 {
+                let mut pad = [0u8; 1];
+                let _ = r.read_exact(&mut pad);
+            }
             data_bytes = Some(data);
-            break;
+            if have_fmt {
+                break;
+            }
         } else {
             let skip = size + (size & 1);
             let mut junk = vec![0u8; skip];
@@ -54,12 +69,21 @@ pub fn read_wav<P: AsRef<Path>>(path: P) -> Result<WavData, String> {
         }
     }
 
+    if !have_fmt {
+        return Err("No fmt chunk found in WAV".into());
+    }
     let raw = data_bytes.ok_or("No data chunk found in WAV")?;
+    if sample_rate == 0 {
+        return Err("Invalid WAV sample rate: 0".into());
+    }
     if channels == 0 || channels > 2 {
         return Err(format!("Unsupported channel count: {channels} (must be 1 or 2)"));
     }
 
     let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if bytes_per_sample == 0 {
+        return Err(format!("Unsupported WAV bits per sample: {bits_per_sample}"));
+    }
     let frame_bytes = bytes_per_sample * channels as usize;
     let num_frames = raw.len() / frame_bytes;
     let mut samples = vec![Vec::with_capacity(num_frames); channels as usize];
@@ -112,7 +136,10 @@ pub fn write_wav<P: AsRef<Path>>(path: P, wav: &WavData) -> Result<(), String> {
 
 pub fn write_wav_to_writer<W: Write>(w: &mut W, wav: &WavData) -> Result<(), String> {
     let ch = wav.channels as usize;
-    let num_frames = wav.samples[0].len();
+    if ch == 0 || wav.samples.len() < ch {
+        return Err("Invalid WAV channel data".into());
+    }
+    let num_frames = wav.samples[..ch].iter().map(|c| c.len()).min().unwrap_or(0);
     let data_size = (num_frames * ch * 2) as u32;
     let riff_size = 36 + data_size;
     let byte_rate = wav.sample_rate * (ch as u32) * 2;

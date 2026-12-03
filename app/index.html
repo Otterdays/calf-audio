@@ -339,6 +339,9 @@
       const res = await fetch('/api/config');
       const data = await res.json();
       $('outDir').value = data.config.output_dir;
+      if (data.config.default_profile) {
+        $('profile').value = data.config.default_profile;
+      }
       const pWrap = $('presets');
       pWrap.innerHTML = '<span class="hint" style="margin:0 4px 0 0;">Quick paths:</span>';
       for (const p of data.presets) {
@@ -353,10 +356,11 @@
 
     async function saveDir() {
       const output_dir = $('outDir').value.trim();
+      const default_profile = $('profile').value;
       const res = await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ output_dir })
+        body: JSON.stringify({ output_dir, default_profile })
       });
       const data = await res.json();
       if (data.ok) {
@@ -372,22 +376,36 @@
       const res = await fetch('/api/files');
       const data = await res.json();
       const list = $('fileList');
+      list.textContent = '';
       if (!data.files.length) {
-        list.innerHTML = `<div class="hint">No .calf files in <span class="mono">${data.output_dir}</span> yet. Paste a YouTube URL or click "Run 8s Synth Test".</div>`;
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.append('No .calf files in ');
+        const mono = document.createElement('span');
+        mono.className = 'mono';
+        mono.textContent = data.output_dir;
+        hint.append(mono, ' yet. Paste a YouTube URL or click "Run 8s Synth Test".');
+        list.appendChild(hint);
         return;
       }
-      list.innerHTML = '';
       for (const f of data.files) {
         const row = document.createElement('div');
         row.className = 'file-item';
-        row.innerHTML = `
-          <div class="file-meta">
-            <div class="file-name">${f.filename}</div>
-            <div class="file-sub">${fmtBytes(f.bytes)} · ${f.bitrate_kbps.toFixed(1)} kbps · ${fmtDur(f.duration_secs)} · ${f.profile}</div>
-          </div>
-          <button type="button">▶ Play</button>
-        `;
-        row.querySelector('button').onclick = () => playFile(f.filename);
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'file-name';
+        nameEl.textContent = f.filename;
+        const subEl = document.createElement('div');
+        subEl.className = 'file-sub';
+        const artistPart = f.artist ? `${f.artist} · ` : '';
+        subEl.textContent = `${artistPart}${fmtBytes(f.bytes)} · ${f.bitrate_kbps.toFixed(1)} kbps · ${fmtDur(f.duration_secs)} · ${f.profile}`;
+        meta.append(nameEl, subEl);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = '▶ Play';
+        btn.onclick = () => playFile(f.filename);
+        row.append(meta, btn);
         list.appendChild(row);
       }
     }

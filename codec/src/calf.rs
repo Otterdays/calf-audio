@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use crate::fft::MdctEngine;
+use crate::fft::{build_transition_window, MdctEngine};
 use crate::psycho::PsychoModel;
 use crate::rans::{rans_decode, rans_encode};
 use crate::wav::WavData;
@@ -10,26 +10,35 @@ use crate::wav::WavData;
 const HOP_SIZE: usize = 1024;
 const SUPERBLOCK_FRAMES: usize = 64;
 const SHORT_M: usize = 256;
+const SHORT_PAD: usize = (HOP_SIZE - SHORT_M) / 2; // 384
+
+const BLOCK_LONG: u8 = 0;
+const BLOCK_SHORT: u8 = 1;
+const BLOCK_LONG_START: u8 = 2;
+const BLOCK_LONG_STOP: u8 = 3;
+const BLOCK_LONG_BRIDGE: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct FrameDesc {
     start: usize,
     m: usize,
+    block_type: u8,
     transient: bool,
 }
 
-pub(crate) fn transient_energy(padded: &[Vec<f32>], pos: usize, prev: &mut f32) -> bool {
-    let end = (pos + 2 * HOP_SIZE).min(padded[0].len());
+pub fn transient_energy(padded: &[Vec<f32>], pos: usize, prev: &mut f32) -> bool {
+    let start = (pos + SHORT_PAD).min(padded[0].len());
+    let end = (start + HOP_SIZE).min(padded[0].len());
     let mut e = 0.0f32;
     for ch in 0..padded.len() {
-        for i in pos..end {
+        for i in start..end {
             let x = padded[ch][i];
             e += x * x;
         }
     }
-    let n = (end - pos).max(1) as f32;
+    let n = (end - start).max(1) as f32;
     let cur = e / n;
-    let is = *prev > 0.0 && cur > *prev * 20.0;
+    let is = *prev > 1e-7 && cur > *prev * 16.0;
     *prev = cur;
     is
 }
@@ -73,7 +82,7 @@ impl Profile {
     }
 
     /// Quantizer step multiplier (higher = more compression, lower = higher fidelity)
-    pub(crate) fn quant_scale(&self) -> f32 {
+    pub fn quant_scale(&self) -> f32 {
         match self {
             Profile::Ultra => 0.72,
             Profile::Balanced => 0.36,
@@ -82,7 +91,7 @@ impl Profile {
     }
 
     /// Frequency (Hz) above which Intensity Stereo (Mid + 5-bit Pan) replaces full Side coding
-    pub(crate) fn is_cutoff_hz(&self) -> f32 {
+    pub fn is_cutoff_hz(&self) -> f32 {
         match self {
             Profile::Ultra => 2800.0,
             Profile::Balanced => 3700.0,
@@ -91,7 +100,7 @@ impl Profile {
     }
 
     /// Frequency (Hz) above which Harmonic Bandwidth Extension (HBE) reconstructs highs
-    pub(crate) fn hbe_cutoff_hz(&self) -> f32 {
+    pub fn hbe_cutoff_hz(&self) -> f32 {
         match self {
             Profile::Ultra => 10500.0,
             Profile::Balanced => 13000.0,
@@ -100,7 +109,7 @@ impl Profile {
     }
 
     /// Dead-zone rounding bias (smaller = wider dead zone = sparser zeros)
-    pub(crate) fn deadzone_bias(&self) -> f32 {
+    pub fn deadzone_bias(&self) -> f32 {
         match self {
             Profile::Ultra => 0.34,
             Profile::Balanced => 0.38,
@@ -117,13 +126,18 @@ pub struct CalfInfo {
     pub total_samples: u64,
     pub num_frames: u32,
     pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    pub year: u16,
+    pub track: u16,
     pub file_bytes: usize,
     pub duration_secs: f64,
     pub bitrate_kbps: f64,
 }
 
 #[inline]
-pub(crate) fn step_from_idx(idx: u8) -> f32 {
+pub fn step_from_idx(idx: u8) -> f32 {
     if idx == 0 {
         0.0
     } else {
@@ -133,7 +147,7 @@ pub(crate) fn step_from_idx(idx: u8) -> f32 {
 }
 
 #[inline]
-pub(crate) fn idx_from_step(step: f32) -> u8 {
+pub fn idx_from_step(step: f32) -> u8 {
     if step <= 0.0 {
         return 0;
     }
@@ -142,7 +156,7 @@ pub(crate) fn idx_from_step(step: f32) -> u8 {
 }
 
 #[inline]
-pub(crate) fn energy_from_hbe_idx(idx: u8) -> f32 {
+pub fn energy_from_hbe_idx(idx: u8) -> f32 {
     if idx == 0 {
         0.0
     } else {
@@ -152,7 +166,7 @@ pub(crate) fn energy_from_hbe_idx(idx: u8) -> f32 {
 }
 
 #[inline]
-pub(crate) fn hbe_idx_from_rms(rms: f32) -> u8 {
+pub fn hbe_idx_from_rms(rms: f32) -> u8 {
     if rms < 1e-5 {
         return 0;
     }
@@ -162,7 +176,7 @@ pub(crate) fn hbe_idx_from_rms(rms: f32) -> u8 {
 
 /// Deterministic fast PRNG for Perceptual Noise Filling (PNF)
 #[inline]
-pub(crate) fn xorshift32(state: &mut u32) -> f32 {
+pub fn xorshift32(state: &mut u32) -> f32 {
     let mut x = *state;
     x ^= x << 13;
     x ^= x >> 17;
@@ -174,19 +188,19 @@ pub(crate) fn xorshift32(state: &mut u32) -> f32 {
 
 /// Pack signed delta into unsigned byte via zig-zag encoding
 #[inline]
-pub(crate) fn zigzag_enc(delta: i32) -> u8 {
+pub fn zigzag_enc(delta: i32) -> u8 {
     let z = ((delta << 1) ^ (delta >> 31)) as u32;
     z.min(255) as u8
 }
 
 #[inline]
-pub(crate) fn zigzag_dec(z: u8) -> i32 {
+pub fn zigzag_dec(z: u8) -> i32 {
     let v = z as u32;
     ((v >> 1) as i32) ^ -((v & 1) as i32)
 }
 
 /// Bit packer for sign bits (1 bit per nonzero MDCT coefficient)
-struct SignWriter {
+pub(crate) struct SignWriter {
     bytes: Vec<u8>,
     cur: u8,
     bits: u8,
@@ -216,7 +230,7 @@ impl SignWriter {
     }
 }
 
-struct SignReader<'a> {
+pub(crate) struct SignReader<'a> {
     bytes: &'a [u8],
     idx: usize,
     bits: u8,
@@ -243,7 +257,7 @@ impl<'a> SignReader<'a> {
 
 /// Quantize a single band's MDCT coefficients using 0.75-power dead-zone companding.
 /// Returns (scale_idx, pnf_level, quantized_coeffs).
-pub(crate) fn quantize_band(
+pub fn quantize_band(
     spec: &[f32],
     mask_thresh: f32,
     tonality: f32,
@@ -389,33 +403,66 @@ pub(crate) fn read_coeffs(
     Ok(())
 }
 
-/// Encode PCM WAV data into CALF v2 binary bytes (variable long/short blocks).
+/// Encode PCM WAV data into CALF v2 binary bytes (variable long/short blocks with exact TDAC).
 pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u8>, String> {
     let channels = wav.channels as usize;
-    let total_samples = wav.samples[0].len();
+    if channels == 0 || channels > 2 {
+        return Err(format!("Unsupported channel count: {channels} (must be 1 or 2)"));
+    }
+    if wav.sample_rate == 0 {
+        return Err("Invalid sample rate: 0".into());
+    }
+    if wav.samples.len() < channels {
+        return Err("WAV sample buffers do not match channel count".into());
+    }
+    let total_samples = wav.samples[..channels].iter().map(|c| c.len()).min().unwrap_or(0);
     let sample_rate = wav.sample_rate;
 
     let num_long_slots = (total_samples + HOP_SIZE - 1) / HOP_SIZE + 1;
     let padded_len = (num_long_slots + 1) * HOP_SIZE;
     let mut padded = vec![vec![0.0f32; padded_len]; channels];
     for ch in 0..channels {
-        padded[ch][HOP_SIZE..HOP_SIZE + total_samples].copy_from_slice(&wav.samples[ch]);
+        padded[ch][HOP_SIZE..HOP_SIZE + total_samples].copy_from_slice(&wav.samples[ch][..total_samples]);
     }
 
-    // First pass: transient detection + frame plan.
+    // First pass: transient detection across all long slots.
     let mut prev_energy = 0.0f32;
     let mut slot_transient = vec![false; num_long_slots];
-    let mut frames: Vec<FrameDesc> = Vec::new();
     for slot in 0..num_long_slots {
         let pos = slot * HOP_SIZE;
         let tr = transient_energy(&padded, pos, &mut prev_energy);
-        slot_transient[slot] = tr;
-        if tr {
+        // Keep first and last slots long so every short run is cleanly bracketed by start/stop windows.
+        slot_transient[slot] = tr && slot > 0 && slot + 1 < num_long_slots;
+    }
+
+    // Build frame plan with exact Princen-Bradley transition window types.
+    let mut frames: Vec<FrameDesc> = Vec::with_capacity(num_long_slots);
+    for slot in 0..num_long_slots {
+        let pos = slot * HOP_SIZE;
+        if slot_transient[slot] {
             for k in 0..(HOP_SIZE / SHORT_M) {
-                frames.push(FrameDesc { start: pos + k * SHORT_M, m: SHORT_M, transient: true });
+                frames.push(FrameDesc {
+                    start: pos + SHORT_PAD + k * SHORT_M,
+                    m: SHORT_M,
+                    block_type: BLOCK_SHORT,
+                    transient: true,
+                });
             }
         } else {
-            frames.push(FrameDesc { start: pos, m: HOP_SIZE, transient: false });
+            let prev_s = slot > 0 && slot_transient[slot - 1];
+            let next_s = slot + 1 < num_long_slots && slot_transient[slot + 1];
+            let block_type = match (prev_s, next_s) {
+                (false, false) => BLOCK_LONG,
+                (false, true) => BLOCK_LONG_START,
+                (true, false) => BLOCK_LONG_STOP,
+                (true, true) => BLOCK_LONG_BRIDGE,
+            };
+            frames.push(FrameDesc {
+                start: pos,
+                m: HOP_SIZE,
+                block_type,
+                transient: false,
+            });
         }
     }
     let total_frames = frames.len();
@@ -433,9 +480,42 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
     let tlen = title_bytes.len().min(65535) as u16;
     out.extend_from_slice(&tlen.to_le_bytes());
     out.extend_from_slice(&title_bytes[..tlen as usize]);
+    // Extended metadata (empty by default; editable later).
+    for field in ["", "", ""] {
+        let b = field.as_bytes();
+        let l = b.len().min(65535) as u16;
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&b[..l as usize]);
+    }
+    out.extend_from_slice(&0u16.to_le_bytes()); // year
+    out.extend_from_slice(&0u16.to_le_bytes()); // track
+
+    // Precompute MDCT engines, transition windows, and psychoacoustic models ONCE.
+    let mdct_long = MdctEngine::new(HOP_SIZE);
+    let mdct_short = MdctEngine::new(SHORT_M);
+    let win_start = build_transition_window(&mdct_long.window, &mdct_short.window, HOP_SIZE, SHORT_M, false, true);
+    let win_stop = build_transition_window(&mdct_long.window, &mdct_short.window, HOP_SIZE, SHORT_M, true, false);
+    let win_bridge = build_transition_window(&mdct_long.window, &mdct_short.window, HOP_SIZE, SHORT_M, true, true);
+
+    let psycho_long = PsychoModel::new(sample_rate, HOP_SIZE);
+    let psycho_short = PsychoModel::new(sample_rate, SHORT_M);
+
+    let band_cutoffs = |psycho: &PsychoModel| {
+        let nb = psycho.bands.len();
+        let is_start = psycho.bands.iter().position(|b| b.center_hz >= profile.is_cutoff_hz()).unwrap_or(nb);
+        let hbe_start = psycho.bands.iter().position(|b| b.center_hz >= profile.hbe_cutoff_hz()).unwrap_or(nb);
+        let pnf_start = psycho.bands.iter().position(|b| b.center_hz >= 1200.0).unwrap_or(nb);
+        (nb, is_start, hbe_start, pnf_start)
+    };
+    let long_cutoffs = band_cutoffs(&psycho_long);
+    let short_cutoffs = band_cutoffs(&psycho_short);
 
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-    let sqrt2 = std::f32::consts::SQRT_2;
+
+    let mut spec_l = vec![0.0f32; HOP_SIZE];
+    let mut spec_r = vec![0.0f32; HOP_SIZE];
+    let mut spec_m = vec![0.0f32; HOP_SIZE];
+    let mut spec_s = vec![0.0f32; HOP_SIZE];
 
     // Process in superblocks of 64 frames.
     let mut frame_i = 0usize;
@@ -448,7 +528,6 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
         let mut escape_stream = Vec::new();
 
         // Previous frame state for temporal delta coding (sized lazily per frame).
-        // We keep separate vectors sized to current frame's band counts.
         let mut prev_m_scale: Vec<i32> = Vec::new();
         let mut prev_s_scale: Vec<i32> = Vec::new();
         let mut prev_hbe: Vec<i32> = Vec::new();
@@ -459,25 +538,14 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
             let fd = frames[frame_i];
             frame_i += 1;
             let m = fd.m;
-            let mdct = MdctEngine::new(m);
-            let psycho = PsychoModel::new(sample_rate, m);
-
-            let nb = psycho.bands.len();
-            let is_start_band = psycho
-                .bands
-                .iter()
-                .position(|b| b.center_hz >= profile.is_cutoff_hz())
-                .unwrap_or(nb);
-            let hbe_start_band = psycho
-                .bands
-                .iter()
-                .position(|b| b.center_hz >= profile.hbe_cutoff_hz())
-                .unwrap_or(nb);
-            let pnf_start_band = psycho
-                .bands
-                .iter()
-                .position(|b| b.center_hz >= 1200.0)
-                .unwrap_or(nb);
+            let (mdct, window, psycho, (nb, is_start_band, hbe_start_band, pnf_start_band)) =
+                match fd.block_type {
+                    BLOCK_SHORT => (&mdct_short, mdct_short.window.as_slice(), &psycho_short, short_cutoffs),
+                    BLOCK_LONG_START => (&mdct_long, win_start.as_slice(), &psycho_long, long_cutoffs),
+                    BLOCK_LONG_STOP => (&mdct_long, win_stop.as_slice(), &psycho_long, long_cutoffs),
+                    BLOCK_LONG_BRIDGE => (&mdct_long, win_bridge.as_slice(), &psycho_long, long_cutoffs),
+                    _ => (&mdct_long, mdct_long.window.as_slice(), &psycho_long, long_cutoffs),
+                };
 
             // Reset temporal state if band counts changed.
             let side_n = is_start_band.min(hbe_start_band);
@@ -494,27 +562,22 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
                 have_prev = true;
             }
 
-            let mut spec_l = vec![0.0f32; m];
-            let mut spec_r = vec![0.0f32; m];
-            let mut spec_m = vec![0.0f32; m];
-            let mut spec_s = vec![0.0f32; m];
-
             let start = fd.start;
-            mdct.forward(&padded[0][start..start + 2 * m], &mut spec_l);
+            mdct.forward_windowed(&padded[0][start..start + 2 * m], window, &mut spec_l[..m]);
 
             if channels == 2 {
-                mdct.forward(&padded[1][start..start + 2 * m], &mut spec_r);
+                mdct.forward_windowed(&padded[1][start..start + 2 * m], window, &mut spec_r[..m]);
                 for k in 0..m {
                     spec_m[k] = (spec_l[k] + spec_r[k]) * inv_sqrt2;
                     spec_s[k] = (spec_l[k] - spec_r[k]) * inv_sqrt2;
                 }
             } else {
-                spec_m.copy_from_slice(&spec_l);
+                spec_m[..m].copy_from_slice(&spec_l[..m]);
             }
 
-            meta_stream.push(if fd.transient { 1u8 } else { 0u8 });
+            meta_stream.push(fd.block_type);
 
-            let (_m_e, m_mask, m_tonal) = psycho.compute_masking(&spec_m, fd.transient);
+            let (_m_e, m_mask, m_tonal) = psycho.compute_masking(&spec_m[..m], fd.transient);
 
             // Mid channel
             for b in 0..hbe_start_band {
@@ -538,7 +601,7 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
             }
 
             if channels == 2 {
-                let (_s_e, s_mask, s_tonal) = psycho.compute_masking(&spec_s, fd.transient);
+                let (_s_e, s_mask, s_tonal) = psycho.compute_masking(&spec_s[..m], fd.transient);
                 let side_end = is_start_band.min(hbe_start_band);
                 for b in 0..side_end {
                     let band = &psycho.bands[b];
@@ -610,33 +673,65 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
         out.extend_from_slice(&escape_stream);
     }
 
-    let _ = sqrt2;
     Ok(out)
 }
 
-pub fn read_calf_info(data: &[u8]) -> Result<CalfInfo, String> {
-    if data.len() < 24 || &data[0..4] != b"CAL2" {
-        return Err("Not a valid CALF v2 file".into());
+pub fn read_calf_info_with_size(data: &[u8], file_bytes: usize) -> Result<CalfInfo, String> {
+    if data.len() >= 4 && &data[0..4] == b"CALF" {
+        let mut info = crate::calf_v1::read_v1_info(data)?;
+        info.file_bytes = file_bytes;
+        info.bitrate_kbps = if info.duration_secs > 0.0 {
+            (file_bytes as f64 * 8.0) / (info.duration_secs * 1000.0)
+        } else {
+            0.0
+        };
+        return Ok(info);
+    }
+    if data.len() < 26 || &data[0..4] != b"CAL2" {
+        return Err("Not a valid CALF file".into());
     }
     let sample_rate = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    if sample_rate == 0 {
+        return Err("Invalid CALF sample rate: 0".into());
+    }
     let channels = data[8];
+    if channels == 0 || channels > 2 {
+        return Err(format!("Invalid CALF channel count: {channels}"));
+    }
     let profile = Profile::from_u8(data[9])?;
     let _hop = u16::from_le_bytes([data[10], data[11]]);
     let total_samples = u64::from_le_bytes([
         data[12], data[13], data[14], data[15], data[16], data[17], data[18], data[19],
     ]);
     let num_frames = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
-    if data.len() < 26 {
-        return Err("Truncated CALF header".into());
-    }
     let tlen = u16::from_le_bytes([data[24], data[25]]) as usize;
     if data.len() < 26 + tlen {
         return Err("Truncated CALF title".into());
     }
     let title = String::from_utf8_lossy(&data[26..26 + tlen]).into_owned();
-    let duration_secs = total_samples as f64 / sample_rate.max(1) as f64;
+
+    let mut p = 26 + tlen;
+    fn read_str(data: &[u8], pos: &mut usize) -> Result<String, String> {
+        if *pos + 2 > data.len() { return Err("Truncated metadata".into()); }
+        let l = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as usize;
+        *pos += 2;
+        if *pos + l > data.len() { return Err("Truncated metadata".into()); }
+        let s = String::from_utf8_lossy(&data[*pos..*pos + l]).into_owned();
+        *pos += l;
+        Ok(s)
+    }
+    let artist = read_str(data, &mut p)?;
+    let album = read_str(data, &mut p)?;
+    let genre = read_str(data, &mut p)?;
+    if p + 4 > data.len() {
+        return Err("Truncated metadata year/track".into());
+    }
+    let year = u16::from_le_bytes([data[p], data[p + 1]]);
+    let track = u16::from_le_bytes([data[p + 2], data[p + 3]]);
+
+    let duration_secs = total_samples as f64 / sample_rate as f64;
     let bitrate_kbps = if duration_secs > 0.0 {
-        (data.len() as f64 * 8.0) / (duration_secs * 1000.0)
+        (file_bytes as f64 * 8.0) / (duration_secs * 1000.0)
     } else {
         0.0
     };
@@ -648,14 +743,58 @@ pub fn read_calf_info(data: &[u8]) -> Result<CalfInfo, String> {
         total_samples,
         num_frames,
         title,
-        file_bytes: data.len(),
+        artist,
+        album,
+        genre,
+        year,
+        track,
+        file_bytes,
         duration_secs,
         bitrate_kbps,
     })
 }
 
-/// Decode CALF v2 binary bytes back into PCM WavData.
+pub fn read_calf_info(data: &[u8]) -> Result<CalfInfo, String> {
+    read_calf_info_with_size(data, data.len())
+}
+
+/// Fast header-only metadata reader: reads only the CALF header from disk instead of the full audio payload.
+pub fn read_calf_info_from_file<P: AsRef<Path>>(path: P) -> Result<CalfInfo, String> {
+    let mut f = File::open(path).map_err(|e| format!("Failed opening file: {e}"))?;
+    let file_bytes = f.metadata().map_err(|e| format!("Failed reading file metadata: {e}"))?.len() as usize;
+    let mut fixed = [0u8; 26];
+    f.read_exact(&mut fixed).map_err(|_| "Truncated CALF header".to_string())?;
+    let mut hdr = fixed.to_vec();
+    let tlen = u16::from_le_bytes([fixed[24], fixed[25]]) as usize;
+    if tlen > 0 {
+        let mut tbuf = vec![0u8; tlen];
+        f.read_exact(&mut tbuf).map_err(|_| "Truncated CALF title".to_string())?;
+        hdr.extend_from_slice(&tbuf);
+    }
+    if &fixed[0..4] == b"CAL2" {
+        for _ in 0..3 {
+            let mut lbuf = [0u8; 2];
+            f.read_exact(&mut lbuf).map_err(|_| "Truncated metadata".to_string())?;
+            hdr.extend_from_slice(&lbuf);
+            let l = u16::from_le_bytes(lbuf) as usize;
+            if l > 0 {
+                let mut sbuf = vec![0u8; l];
+                f.read_exact(&mut sbuf).map_err(|_| "Truncated metadata".to_string())?;
+                hdr.extend_from_slice(&sbuf);
+            }
+        }
+        let mut tail = [0u8; 4];
+        f.read_exact(&mut tail).map_err(|_| "Truncated metadata year/track".to_string())?;
+        hdr.extend_from_slice(&tail);
+    }
+    read_calf_info_with_size(&hdr, file_bytes)
+}
+
+/// Decode CALF (v1 or v2) binary bytes back into PCM WavData.
 pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
+    if data.len() >= 4 && &data[0..4] == b"CALF" {
+        return crate::calf_v1::decode_v1(data);
+    }
     let info = read_calf_info(data)?;
     let channels = info.channels as usize;
     let total_samples = info.total_samples as usize;
@@ -665,16 +804,60 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
 
     let tlen = u16::from_le_bytes([data[24], data[25]]) as usize;
     let mut pos = 26 + tlen;
+    // skip extended metadata (artist, album, genre, year, track)
+    for _ in 0..3 {
+        if pos + 2 > data.len() { return Err("Truncated metadata".into()); }
+        let l = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2 + l;
+        if pos > data.len() { return Err("Truncated metadata".into()); }
+    }
+    pos += 4;
+    if pos > data.len() { return Err("Truncated metadata".into()); }
 
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
     let sqrt2 = std::f32::consts::SQRT_2;
     let mut rng_state: u32 = 0x51A7_C0DE;
 
-    // Over-allocate; trim later.
-    let padded_len = num_frames * 1024 + 2048;
+    // Precompute MDCT engines, transition windows, and psychoacoustic models ONCE.
+    let mdct_long = MdctEngine::new(HOP_SIZE);
+    let mdct_short = MdctEngine::new(SHORT_M);
+    let win_start = build_transition_window(&mdct_long.window, &mdct_short.window, HOP_SIZE, SHORT_M, false, true);
+    let win_stop = build_transition_window(&mdct_long.window, &mdct_short.window, HOP_SIZE, SHORT_M, true, false);
+    let win_bridge = build_transition_window(&mdct_long.window, &mdct_short.window, HOP_SIZE, SHORT_M, true, true);
+
+    let psycho_long = PsychoModel::new(sample_rate, HOP_SIZE);
+    let psycho_short = PsychoModel::new(sample_rate, SHORT_M);
+
+    let band_cutoffs = |psycho: &PsychoModel| {
+        let nb = psycho.bands.len();
+        let is_start = psycho.bands.iter().position(|b| b.center_hz >= profile.is_cutoff_hz()).unwrap_or(nb);
+        let hbe_start = psycho.bands.iter().position(|b| b.center_hz >= profile.hbe_cutoff_hz()).unwrap_or(nb);
+        let pnf_start = psycho.bands.iter().position(|b| b.center_hz >= 1200.0).unwrap_or(nb);
+        (nb, is_start, hbe_start, pnf_start)
+    };
+    let long_cutoffs = band_cutoffs(&psycho_long);
+    let short_cutoffs = band_cutoffs(&psycho_short);
+
+    // Allocate output buffer sized to total_samples + overlap padding (guarded against corrupt huge headers).
+    let padded_len = total_samples
+        .checked_add(4 * HOP_SIZE)
+        .ok_or("Invalid total_samples in CALF header")?;
+    if padded_len > 2_000_000_000 {
+        return Err("Implausible total_samples in CALF header".into());
+    }
     let mut out_padded = vec![vec![0.0f32; padded_len]; channels];
 
+    let mut spec_m = vec![0.0f32; HOP_SIZE];
+    let mut spec_s = vec![0.0f32; HOP_SIZE];
+    let mut spec_l = vec![0.0f32; HOP_SIZE];
+    let mut spec_r = vec![0.0f32; HOP_SIZE];
+    let mut time_block = vec![0.0f32; 2 * HOP_SIZE];
+    let mut q_buf = vec![0i32; HOP_SIZE];
+    let max_pan_bands = (long_cutoffs.0 - long_cutoffs.1).max(short_cutoffs.0 - short_cutoffs.1);
+    let mut pan_angles = vec![16i32; max_pan_bands];
+
     let mut frame_start = 0usize;
+    let mut proper_short = false;
     let mut frame_idx = 0usize;
     while frame_idx < num_frames {
         let sb_frames = (num_frames - frame_idx).min(SUPERBLOCK_FRAMES);
@@ -716,35 +899,33 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
         for _ in 0..sb_frames {
             let bt = *meta_stream.get(meta_pos).ok_or("EOF meta block type")?;
             meta_pos += 1;
-            let short = bt != 0;
-            let m = if short { SHORT_M } else { HOP_SIZE };
 
-            let mdct = MdctEngine::new(m);
-            let psycho = PsychoModel::new(sample_rate, m);
-            let nb = psycho.bands.len();
-            let is_start_band = psycho
-                .bands
-                .iter()
-                .position(|b| b.center_hz >= profile.is_cutoff_hz())
-                .unwrap_or(nb);
-            let hbe_start_band = psycho
-                .bands
-                .iter()
-                .position(|b| b.center_hz >= profile.hbe_cutoff_hz())
-                .unwrap_or(nb);
-            let pnf_start_band = psycho
-                .bands
-                .iter()
-                .position(|b| b.center_hz >= 1200.0)
-                .unwrap_or(nb);
-
-            let mut spec_m = vec![0.0f32; m];
-            let mut spec_s = vec![0.0f32; m];
-            let mut spec_l = vec![0.0f32; m];
-            let mut spec_r = vec![0.0f32; m];
-            let mut time_block = vec![0.0f32; 2 * m];
-            let mut q_buf = vec![0i32; m];
-            let mut pan_angles = vec![16i32; nb - is_start_band];
+            let (m, mdct, window, psycho, (nb, is_start_band, hbe_start_band, pnf_start_band), start) =
+                match bt {
+                    BLOCK_LONG => {
+                        proper_short = false;
+                        (HOP_SIZE, &mdct_long, mdct_long.window.as_slice(), &psycho_long, long_cutoffs, frame_start)
+                    }
+                    BLOCK_LONG_START => {
+                        proper_short = true;
+                        (HOP_SIZE, &mdct_long, win_start.as_slice(), &psycho_long, long_cutoffs, frame_start)
+                    }
+                    BLOCK_LONG_STOP => {
+                        proper_short = false;
+                        (HOP_SIZE, &mdct_long, win_stop.as_slice(), &psycho_long, long_cutoffs, frame_start)
+                    }
+                    BLOCK_LONG_BRIDGE => {
+                        proper_short = true;
+                        (HOP_SIZE, &mdct_long, win_bridge.as_slice(), &psycho_long, long_cutoffs, frame_start)
+                    }
+                    // BLOCK_SHORT (1) or any legacy nonzero short marker:
+                    // If preceded by a proper transition window (start/bridge), align at +SHORT_PAD;
+                    // otherwise keep legacy offset for backwards compatibility with older CAL2 files.
+                    _ => {
+                        let st = if proper_short { frame_start + SHORT_PAD } else { frame_start };
+                        (SHORT_M, &mdct_short, mdct_short.window.as_slice(), &psycho_short, short_cutoffs, st)
+                    }
+                };
 
             let side_n = is_start_band.min(hbe_start_band);
             if prev_m_scale.len() != hbe_start_band
@@ -758,8 +939,8 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
                 prev_pan = vec![16i32; nb - is_start_band];
             }
 
-            spec_m.fill(0.0);
-            spec_s.fill(0.0);
+            spec_m[..m].fill(0.0);
+            spec_s[..m].fill(0.0);
 
             // Mid
             for b in 0..hbe_start_band {
@@ -839,16 +1020,16 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
             }
 
             let src_start = if hbe_start_band > 0 {
-                psycho.bands[hbe_start_band - 1].start_bin / 2
+                (psycho.bands[hbe_start_band - 1].start_bin / 2).min(m - 1)
             } else {
-                64
+                64.min(m - 1)
             };
             let src_end = if hbe_start_band < nb {
-                psycho.bands[hbe_start_band].start_bin.max(src_start + 32)
+                psycho.bands[hbe_start_band].start_bin.max(src_start + 32).min(m)
             } else {
                 m
             };
-            let src_len = (src_end - src_start).max(1);
+            let src_len = src_end.saturating_sub(src_start).max(1);
 
             for b in hbe_start_band..nb {
                 let band = &psycho.bands[b];
@@ -878,7 +1059,6 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
                 }
             }
 
-            let start = frame_start;
             if channels == 2 {
                 let side_end = is_start_band.min(hbe_start_band);
                 for b in 0..side_end {
@@ -899,20 +1079,20 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
                     }
                 }
 
-                mdct.inverse(&spec_l, &mut time_block);
+                mdct.inverse_windowed(&spec_l[..m], window, &mut time_block[..2 * m]);
                 for i in 0..2 * m {
                     if start + i < out_padded[0].len() {
                         out_padded[0][start + i] += time_block[i];
                     }
                 }
-                mdct.inverse(&spec_r, &mut time_block);
+                mdct.inverse_windowed(&spec_r[..m], window, &mut time_block[..2 * m]);
                 for i in 0..2 * m {
                     if start + i < out_padded[1].len() {
                         out_padded[1][start + i] += time_block[i];
                     }
                 }
             } else {
-                mdct.inverse(&spec_m, &mut time_block);
+                mdct.inverse_windowed(&spec_m[..m], window, &mut time_block[..2 * m]);
                 for i in 0..2 * m {
                     if start + i < out_padded[0].len() {
                         out_padded[0][start + i] += time_block[i];
@@ -937,6 +1117,69 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
         channels: info.channels as u16,
         samples,
     })
+}
+
+pub fn set_meta(
+    data: &[u8],
+    title: &str,
+    artist: &str,
+    album: &str,
+    genre: &str,
+    year: u16,
+    track: u16,
+) -> Result<Vec<u8>, String> {
+    if data.len() < 26 || &data[0..4] != b"CAL2" {
+        return Err("Not a valid CALF v2 file".into());
+    }
+    let sample_rate = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let channels = data[8];
+    let profile = data[9];
+    let hop = u16::from_le_bytes([data[10], data[11]]);
+    let total_samples = u64::from_le_bytes([
+        data[12], data[13], data[14], data[15], data[16], data[17], data[18], data[19],
+    ]);
+    let num_frames = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+
+    let mut pos = 24usize;
+    // skip original title
+    if pos + 2 > data.len() { return Err("Truncated header".into()); }
+    let tlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2 + tlen;
+    // skip original artist/album/genre/year/track
+    for _ in 0..3 {
+        if pos + 2 > data.len() { return Err("Truncated header".into()); }
+        let l = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2 + l;
+    }
+    pos += 4; // year + track
+    if pos > data.len() { return Err("Truncated header".into()); }
+    let payload = &data[pos..];
+
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(b"CAL2");
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.push(channels);
+    out.push(profile);
+    out.extend_from_slice(&hop.to_le_bytes());
+    out.extend_from_slice(&total_samples.to_le_bytes());
+    out.extend_from_slice(&num_frames.to_le_bytes());
+
+    let tb = title.as_bytes();
+    let tl = tb.len().min(65535) as u16;
+    out.extend_from_slice(&tl.to_le_bytes());
+    out.extend_from_slice(&tb[..tl as usize]);
+
+    for field in [artist, album, genre] {
+        let b = field.as_bytes();
+        let l = b.len().min(65535) as u16;
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&b[..l as usize]);
+    }
+    out.extend_from_slice(&year.to_le_bytes());
+    out.extend_from_slice(&track.to_le_bytes());
+
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
 pub fn write_bytes<P: AsRef<Path>>(path: P, bytes: &[u8]) -> Result<(), String> {
@@ -973,5 +1216,51 @@ mod tests {
         assert_eq!(dec.sample_rate, 44100);
         assert_eq!(dec.channels, 2);
         assert_eq!(dec.samples[0].len(), n);
+    }
+
+    #[test]
+    fn roundtrip_mono_and_metadata() {
+        let sr = 44100usize;
+        let n = sr / 2;
+        let mono: Vec<f32> = (0..n)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 523.25 * i as f32 / sr as f32).sin())
+            .collect();
+        let wav = WavData { sample_rate: 44100, channels: 1, samples: vec![mono] };
+        let enc = encode_calf(&wav, Profile::Ultra, "Mono Track").unwrap();
+        let tagged = set_meta(&enc, "Mono \"Quoted\"", "Art\u{200b}ist", "Album", "Test", 2026, 4).unwrap();
+        let info = read_calf_info(&tagged).unwrap();
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.title, "Mono \"Quoted\"");
+        assert_eq!(info.artist, "Art\u{200b}ist");
+        assert_eq!(info.year, 2026);
+        assert_eq!(info.track, 4);
+        let dec = decode_calf(&tagged).unwrap();
+        assert_eq!(dec.channels, 1);
+        assert_eq!(dec.samples[0].len(), n);
+    }
+
+    #[test]
+    fn transient_block_switching_quality() {
+        let (wav, onsets) = crate::bench::transient_signal(44100, 4);
+        let enc = encode_calf(&wav, Profile::Balanced, "transients").unwrap();
+        let dec = decode_calf(&enc).unwrap();
+        let m = crate::bench::measure(&wav, &dec, Some(&onsets));
+        assert!(m.band_err_db < 2.2, "Transient band energy error too high (broken TDAC?): {:.2} dB", m.band_err_db);
+        assert!(m.seg_snr_db > 18.0, "Transient segSNR too low: {:.2} dB", m.seg_snr_db);
+        assert!(m.pre_echo_db.unwrap_or(0.0) < -21.0, "Pre-echo too high: {:?} dB", m.pre_echo_db);
+    }
+
+    #[test]
+    fn corrupt_inputs_return_err_not_panic() {
+        assert!(read_calf_info(b"").is_err());
+        assert!(read_calf_info(b"CAL2").is_err());
+        assert!(decode_calf(b"NOPE123456789012345678901234567890").is_err());
+        // Zero channels
+        let mut bad = vec![0u8; 40];
+        bad[0..4].copy_from_slice(b"CAL2");
+        bad[4..8].copy_from_slice(&44100u32.to_le_bytes());
+        bad[8] = 0; // invalid channels
+        assert!(read_calf_info(&bad).is_err());
+        assert!(decode_calf(&bad).is_err());
     }
 }

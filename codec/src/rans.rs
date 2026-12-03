@@ -103,6 +103,9 @@ impl RansModel {
             let sym = data[*pos] as usize;
             let freq = u16::from_le_bytes([data[*pos + 1], data[*pos + 2]]);
             *pos += 3;
+            if freq == 0 || freqs[sym] != 0 {
+                return Err("Corrupt rANS table: invalid or duplicate symbol frequency".into());
+            }
             freqs[sym] = freq;
             sum += freq as u32;
         }
@@ -159,6 +162,9 @@ pub fn rans_decode(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     *pos += 4;
     if sym_len == 0 {
         return Ok(Vec::new());
+    }
+    if sym_len > 64 * 1024 * 1024 {
+        return Err(format!("Implausible rANS symbol count: {sym_len}"));
     }
 
     let model = RansModel::deserialize(data, pos)?;

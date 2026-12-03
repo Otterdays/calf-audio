@@ -1,190 +1,114 @@
 <div align="center">
-  <img src="docs/icon.svg" alt="CALF Audio Logo" width="84" />
-  <h1>CALF Audio (<code>.calf</code>)</h1>
+  <img src="docs/icon.svg" alt="CALF Audio logo" width="84" />
+  <h1>CALF Audio</h1>
+  <p><strong>Convert YouTube audio into compact <code>.calf</code> files and play them on your computer.</strong></p>
   <p>
-    <strong>Compact Audio Listening Format</strong> — Turn YouTube videos into tiny, high-quality <code>.calf</code> audio files on your computer.
-  </p>
-  <p>
-    <a href="https://otterdays.github.io/calf-audio/">Live Landing Page</a> •
-    <a href="#how-to-install-and-run">Quick Start</a> •
-    <a href="#how-to-use-the-app">User Guide</a> •
-    <a href="#quality-modes-explained">Quality Modes</a> •
-    <a href="#for-developers-and-power-users">CLI &amp; Technical Docs</a>
+    <a href="https://otterdays.github.io/calf-audio/">Project page</a> ·
+    <a href="#install-and-launch">Install and launch</a> ·
+    <a href="#use-the-app">Use the app</a> ·
+    <a href="#technical-details">Technical details</a>
   </p>
 </div>
 
----
+## What this project is
 
-## What is CALF?
+CALF Audio is a small desktop app for turning a YouTube video into an audio file in the project's own `.calf` format. It includes a local browser interface as an alternative to the desktop window. Converted files can be played from the app, and the standalone Rust codec can also encode WAV files, decode `.calf` files, and inspect file metadata.
 
-**CALF** is two things in one simple package:
+The repository also contains an early Flutter player project in `player/`. It is a separate work in progress; the main supported workflow today is the desktop converter.
 
-1. **A super-compact audio file format (`.calf`)** that shrinks music and speech down to **half (or even less) the file size of a standard MP3**, while keeping clear stereo sound.
-2. **A lightweight desktop app** where you paste a YouTube link, click **Convert**, and play back your saved `.calf` files right away—no browser tabs, ads, or complicated menus.
+### What the app does
 
-> **How much space does it save?**  
-> On a typical 10-second stereo music clip:
-> - **Uncompressed WAV:** ~1,764 KB
-> - **Standard 128k MP3:** ~160 KB
-> - **CALF (`balanced`):** ~60 KB (**62.6% smaller than MP3**, **~29× smaller than WAV**)
+- Converts a single YouTube video to `.calf` audio.
+- Offers `ultra`, `balanced`, and `studio` encoding profiles.
+- Saves track metadata when it is available.
+- Lets you choose an output folder, browse saved files, and play selected `.calf` files.
+- Can generate a short synthetic sample and optionally save a 128 kbps MP3 alongside a conversion for comparison.
+- Provides a local web interface for converting and playing files in a browser.
 
----
+The `.calf` format is designed for compact, perceptually coded audio. File size and sound quality vary with the source and selected profile; the profiles are convenience presets, not a guarantee that every file will be smaller than an MP3.
 
-## Quality Modes Explained
+## Install and launch
 
-When converting audio, you can choose between three quality presets depending on whether you want the smallest possible file or maximum audio detail:
+### Requirements
 
-| Preset | Typical Bitrate | Space Saved vs. 128k MP3 | Size vs. Uncompressed WAV | Best For |
-| :--- | :--- | :--- | :--- | :--- |
-| **`ultra`** | ~35.5 kbps | **~72% smaller** | ~39.7× smaller | Podcasts, voice, or squeezing maximum songs onto limited storage |
-| **`balanced`** *(default)* | ~47.9 kbps | **~63% smaller** | ~29.4× smaller | Everyday music listening — best mix of tiny size and crisp sound |
-| **`studio`** | ~64.2 kbps | **~50% smaller** | ~22.0× smaller | High-detail music where you want extra clarity in cymbals and vocals |
+- Git
+- [Rust and Cargo](https://rustup.rs/) to build the audio codec
+- [`uv`](https://docs.astral.sh/uv/getting-started/installation/) to create the Python environment and install app dependencies
+- A supported Linux desktop environment for the Tkinter desktop window. Linux may also need Tkinter and an audio playback utility such as `paplay`, `aplay`, or `pw-play`.
 
-*Encoding 10 seconds of stereo audio takes roughly **35 milliseconds** (~285× faster than real-time).*
+The project pins Python through `.python-version`; `uv` will manage the required Python version. You do not need to install `yt-dlp` or FFmpeg separately: Python dependencies provide `yt-dlp` and `imageio-ffmpeg`.
 
----
+### Get the project
 
-## What You Need Before Starting
-
-Even if you have never written code before, you only need **two free tools** installed on your computer. Everything else (including Python 3.15, `yt-dlp` for YouTube, and `ffmpeg` for audio decoding) is downloaded automatically when you start the app.
-
-1. **Rust (Cargo)** — Needed once to build the fast audio encoder.
-   - Install from [rustup.rs](https://rustup.rs/) or run in your terminal:
-     ```bash
-     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-     ```
-2. **`uv` (Python manager)** — Automatically sets up Python and the app's libraries in one step.
-   - Install from [docs.astral.sh/uv](https://docs.astral.sh/uv/getting-started/installation/) or run:
-     ```bash
-     curl -LsSf https://astral.sh/uv/install.sh | sh
-     ```
-
-> **Note for Linux users:** The desktop window uses Python's built-in `tkinter` library and plays audio with `paplay`, `aplay`, `pw-play`, or your system's default audio player. If you prefer a browser interface instead of a desktop window, see [Web UI Mode](#prefer-using-your-web-browser).
-
----
-
-## How to Install and Run
-
-Open your **Terminal** app and copy-paste these commands one at a time:
-
-### 1. Download this project
 ```bash
 git clone https://github.com/Otterdays/calf-audio.git
 cd calf-audio
 ```
-*(If you downloaded the ZIP from GitHub instead, unzip it, open a Terminal inside that folder, and skip straight to Step 2.)*
 
-### 2. Launch the app
+### Launch the desktop app
+
 ```bash
 ./run.sh
 ```
-**What happens the first time you run this?**
-- It builds the `calf-codec` audio engine automatically (this takes a few seconds the first time, and is instant afterward).
-- `uv` sets up Python and downloads `yt-dlp` and `ffmpeg` into a self-contained folder inside the project (it won't clutter the rest of your computer).
-- The **CALF Audio** desktop window opens!
 
----
+On first launch, the script builds the Rust codec and `uv` prepares the Python environment. Later launches reuse those local files.
 
-## How to Use the App
+If the script is not executable, run `chmod +x run.sh` once and try again.
 
-The app window has three simple sections:
-
-1. **Output Location**  
-   - Shows where your `.calf` files will be saved (defaults to the `output/` folder inside the project).
-   - Click **Browse…** to pick any folder (like your `Music` or `Downloads` folder), then click **Save**.
-2. **Convert YouTube URL to `.calf`**  
-   - Paste any YouTube link into the text box.
-   - Pick a quality mode (`ultra`, `balanced`, or `studio`).
-   - *(Optional)* Check **"Also save 128k MP3 side-by-side for comparison"** if you want both files so you can hear and compare the file sizes yourself.
-   - Click **Convert**.
-   - **Want to test without a YouTube link?** Click **Run 8s Synth Test** to instantly generate an 8-second musical test track and see how small `.calf` makes it.
-3. **Saved `.calf` Files**  
-   - Lists every `.calf` file in your output folder along with its size, bitrate, length, and quality mode.
-   - Click a file in the list and press **▶ Play Selected `.calf`** to listen, or **■ Stop** to stop playback.
-   - Click **Open Output Folder** to view your saved files in your file manager.
-
-### Prefer Using Your Web Browser?
-
-Instead of the desktop window, you can run the included local web app:
+### Run the browser interface
 
 ```bash
 uv run python app/server.py
 ```
 
-Then open **http://127.0.0.1:8765** in any web browser to convert, browse, and play `.calf` files directly in your browser.
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765) in a browser on the same computer. Stop the local server with `Ctrl+C` in the terminal.
 
----
+## Use the app
 
-## For Developers and Power Users
+1. Set the output folder. By default, files go into the project's `output/` directory.
+2. Paste a YouTube video URL.
+3. Choose a profile:
+   - `ultra` prioritizes smaller files.
+   - `balanced` is the default general-purpose option.
+   - `studio` prioritizes retaining more audio detail.
+4. Optionally request a side-by-side 128 kbps MP3, then select **Convert**.
+5. Select a saved `.calf` file to play it, or open the output folder to manage files.
 
-### Command-Line Usage (`calf-codec`)
+Use **Run 8s Synth Test** in the desktop app to create a local sample without downloading a video. YouTube availability and access restrictions are controlled by YouTube and may affect downloads.
 
-You can build and run the standalone Rust CLI directly with **zero external Rust crate dependencies**:
+## Command-line codec
+
+The Rust codec can be used independently of the graphical app. From the project root:
 
 ```bash
-# 1. Build the release binary
 cd codec
 cargo build --release
 
-# 2. Encode a WAV file to .calf (profiles: ultra, balanced, studio)
+# Encode WAV audio
 ./target/release/calf-codec encode input.wav output.calf --profile balanced --title "My Track"
 
-# 3. Decode a .calf file back to standard WAV (use "-" to stream WAV to stdout)
+# Decode CALF audio to WAV
 ./target/release/calf-codec decode output.calf restored.wav
 
-# 4. Inspect metadata (size, bitrate, duration, sample rate, channels, profile, title)
+# Show file metadata
 ./target/release/calf-codec info output.calf
-
-# 5. Run the built-in 10-second synthetic music & transient benchmark
-./target/release/calf-codec synth-bench
 ```
 
-<details>
-<summary><strong>🧠 How <code>.calf</code> Compression Works Under the Hood (Click to expand)</strong></summary>
+The CLI also supports `set-meta` for editing metadata and `synth-bench` for its built-in synthetic audio benchmark. Run `./target/release/calf-codec help` to see the available commands.
 
-1. **Vorbis-Windowed Fast MDCT (`codec/src/fft.rs`)**  
-   Splits stereo audio into overlapping 2048-sample frequency blocks using an `O(N log N)` Modified Discrete Cosine Transform with Princen-Bradley time-domain aliasing cancellation (`< 1e-5` reconstruction error).
-2. **24-Band Bark Psychoacoustic Model (`codec/src/psycho.rs`)**  
-   Models how human ears actually hear—calculating the Terhardt absolute threshold of hearing, asymmetric masking (loud sounds hiding quiet nearby frequencies), and Spectral Flatness tonality to discard inaudible detail.
-3. **Joint M/S + Intensity Stereo + HBE + PNF (`codec/src/calf.rs`)**  
-   - **Mid/Side coding** removes redundant information shared between left and right speakers.
-   - **Intensity Stereo** replaces high-frequency stereo channels with a single spectrum plus compact 5-bit pan angles.
-   - **Harmonic Bandwidth Extension (HBE)** & **Perceptual Noise Filling (PNF)** reconstruct airy upper frequencies cleanly without wasting bits.
-4. **32-bit rANS Entropy Coder (`codec/src/rans.rs`)**  
-   Packs the quantized frequency coefficients tightly across 64-frame superblocks using Range Asymmetric Numeral Systems.
+## Project status and layout
 
-</details>
+- `app/` — Tkinter desktop app, conversion/server logic, and the local web app page.
+- `codec/` — Rust `.calf` encoder, decoder, and command-line tools.
+- `web/` — Browser UI served locally by `app/server.py`.
+- `docs/` — Static project landing page and logo.
+- `player/` — Early Flutter player and Rust audio core scaffold; see [ROADMAP.md](ROADMAP.md).
+- `run.sh` — Builds the codec when needed and launches the desktop app.
 
----
+## Technical details
 
-## What's Inside This Project
+The application pipeline downloads audio with `yt-dlp`, uses FFmpeg to convert it to stereo PCM WAV, then calls the Rust codec to encode `.calf`. The desktop app is written in Python with Tkinter; the browser UI is served locally by Python's standard HTTP server. User settings are stored in `config.json`, and generated audio is written to `output/` by default.
 
-| File / Folder | What It Does |
-| :--- | :--- |
-| `run.sh` | One-click launcher script that builds the codec (if needed) and opens the desktop app |
-| `app/desktop.py` | Native desktop app interface (built with Python `tkinter`) |
-| `app/server.py` | Shared YouTube-to-`.calf` converter logic + optional local web server (`http://127.0.0.1:8765`) |
-| `app/index.html` | Interface for the optional local web server |
-| `codec/` | Zero-dependency Rust source code for the `.calf` encoder, decoder, and benchmark tool |
-| `docs/` & `web/` | Static landing page and logo (`docs/icon.svg`) hosted on GitHub Pages |
-| `output/` | Default folder where converted `.calf` audio files are saved |
-| `config.json` | Automatically created file that remembers your chosen output folder and default profile |
+The codec is implemented in Rust and includes a windowed transform, psychoacoustic analysis, stereo coding, bandwidth reconstruction tools, and entropy coding. These internals and quality/size tradeoffs are evolving; see `codec/src/` for the implementation.
 
----
-
-## Troubleshooting
-
-- **`Permission denied` when running `./run.sh`**  
-  Make the script executable first, then run it again:
-  ```bash
-  chmod +x run.sh
-  ./run.sh
-  ```
-- **`cargo: command not found` or `uv: command not found`**  
-  After installing Rust or `uv`, close and reopen your Terminal window so your system detects the new commands.
-- **No sound when clicking Play in the desktop app**  
-  The desktop player looks for `paplay`, `aplay`, `pw-play`, or `xdg-open` on Linux. Alternatively, run `uv run python app/server.py` and play files right inside your web browser at `http://127.0.0.1:8765`.
-- **Running the Rust unit tests**  
-  ```bash
-  cd codec && cargo test
-  ```
+The `player/` scaffold uses Flutter for its interface and a Rust FFI core for decoding and audio output. Its roadmap includes streaming decode, seek improvements, mobile builds, and release packaging.

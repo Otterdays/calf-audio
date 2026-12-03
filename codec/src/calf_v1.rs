@@ -92,7 +92,13 @@ pub fn read_v1_info(data: &[u8]) -> Result<CalfInfo, String> {
         return Err("Not a valid CALF file".into());
     }
     let sample_rate = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    if sample_rate == 0 {
+        return Err("Invalid CALF sample rate: 0".into());
+    }
     let channels = data[8];
+    if channels == 0 || channels > 2 {
+        return Err(format!("Invalid CALF channel count: {channels}"));
+    }
     let profile = Profile::from_u8(data[9])?;
     let _hop = u16::from_le_bytes([data[10], data[11]]);
     let total_samples = u64::from_le_bytes([
@@ -121,6 +127,11 @@ pub fn read_v1_info(data: &[u8]) -> Result<CalfInfo, String> {
         total_samples,
         num_frames,
         title,
+        artist: String::new(),
+        album: String::new(),
+        genre: String::new(),
+        year: 0,
+        track: 0,
         file_bytes: data.len(),
         duration_secs,
         bitrate_kbps,
@@ -294,16 +305,16 @@ pub fn decode_v1(data: &[u8]) -> Result<WavData, String> {
 
             // 3. Reconstruct Harmonic Bandwidth Extension (HBE) bands by spectral folding + envelope shaping
             let src_start = if hbe_start_band > 0 {
-                psycho.bands[hbe_start_band - 1].start_bin / 2
+                (psycho.bands[hbe_start_band - 1].start_bin / 2).min(HOP_SIZE - 1)
             } else {
-                64
+                64.min(HOP_SIZE - 1)
             };
             let src_end = if hbe_start_band < nb {
-                psycho.bands[hbe_start_band].start_bin.max(src_start + 32)
+                psycho.bands[hbe_start_band].start_bin.max(src_start + 32).min(HOP_SIZE)
             } else {
                 HOP_SIZE
             };
-            let src_len = (src_end - src_start).max(1);
+            let src_len = src_end.saturating_sub(src_start).max(1);
 
             for b in hbe_start_band..nb {
                 let band = &psycho.bands[b];

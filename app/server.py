@@ -28,33 +28,46 @@ CONFIG_PATH = ROOT_DIR / "config.json"
 CALF_BIN = ROOT_DIR / "codec" / "target" / "release" / "calf-codec"
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 DEFAULT_OUTPUT_DIR = str((ROOT_DIR / "output").resolve())
+VALID_PROFILES = ("ultra", "balanced", "studio")
 
 _config_lock = threading.Lock()
+_wav_cache_lock = threading.Lock()
+_wav_cache: dict = {"key": None, "bytes": b""}
+
+
+def _read_config_unlocked() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if "output_dir" in cfg:
+                cfg.setdefault("default_profile", "balanced")
+                return cfg
+        except Exception:
+            pass
+    cfg = {"output_dir": DEFAULT_OUTPUT_DIR, "default_profile": "balanced"}
+    Path(cfg["output_dir"]).mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
 
 
 def load_config() -> dict:
     with _config_lock:
-        if CONFIG_PATH.exists():
-            try:
-                cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                if "output_dir" in cfg:
-                    return cfg
-            except Exception:
-                pass
-        cfg = {"output_dir": DEFAULT_OUTPUT_DIR, "default_profile": "balanced"}
-        Path(cfg["output_dir"]).mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        return cfg
+        return _read_config_unlocked()
 
 
 def save_config(cfg: dict) -> dict:
     with _config_lock:
-        out_dir = os.path.expanduser(cfg.get("output_dir", DEFAULT_OUTPUT_DIR).strip() or DEFAULT_OUTPUT_DIR)
+        existing = _read_config_unlocked()
+        raw_dir = cfg.get("output_dir", existing.get("output_dir", DEFAULT_OUTPUT_DIR))
+        out_dir = os.path.expanduser((raw_dir or "").strip() or DEFAULT_OUTPUT_DIR)
         out_path = Path(out_dir).resolve()
         out_path.mkdir(parents=True, exist_ok=True)
+        prof = str(cfg.get("default_profile") or existing.get("default_profile") or "balanced").strip().lower()
+        if prof not in VALID_PROFILES:
+            prof = "balanced"
         new_cfg = {
             "output_dir": str(out_path),
-            "default_profile": cfg.get("default_profile", "balanced"),
+            "default_profile": prof,
         }
         CONFIG_PATH.write_text(json.dumps(new_cfg, indent=2), encoding="utf-8")
         return new_cfg
@@ -108,6 +121,22 @@ def encode_wav_to_calf(wav_path: Path, calf_path: Path, profile: str, title: str
     return json.loads(proc.stdout.strip())
 
 
+def set_calf_meta(calf_path: Path, **fields) -> dict:
+    if not CALF_BIN.exists():
+        raise RuntimeError(f"calf-codec binary not found at {CALF_BIN}.")
+    args = [str(CALF_BIN), "set-meta", str(calf_path), str(calf_path)]
+    for key, cli in (("title", "--title"), ("artist", "--artist"), ("album", "--album"), ("genre", "--genre"), ("year", "--year"), ("track", "--track")):
+        if key in fields:
+            args += [cli, str(fields[key])]
+    proc = subprocess.run(args, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "calf-codec set-meta failed")
+    try:
+        return json.loads(proc.stdout.strip())
+    except Exception:
+        return {}
+
+
 def get_calf_info(calf_path: Path) -> dict | None:
     if not CALF_BIN.exists():
         return None
@@ -126,6 +155,10 @@ def get_calf_info(calf_path: Path) -> dict | None:
 
 
 def convert_youtube_to_calf(url: str, profile: str, output_dir: str, also_mp3: bool = False) -> dict:
+    profile = (profile or "balanced").strip().lower()
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Invalid profile '{profile}' (must be ultra, balanced, or studio)")
+
     out_path = Path(os.path.expanduser(output_dir)).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -143,9 +176,22 @@ def convert_youtube_to_calf(url: str, profile: str, output_dir: str, also_mp3: b
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            title = info.get("title") or "youtube_audio"
+            if not isinstance(info, dict):
+                raise RuntimeError("yt-dlp returned no metadata for this URL")
+            title = info.get("track") or info.get("title") or "youtube_audio"
+            artist = info.get("artist") or info.get("uploader") or info.get("channel") or ""
+            album = info.get("album") or "YouTube"
+            year = 0
+            raw_year = info.get("release_year") or (info.get("upload_date") or "")[:4]
+            try:
+                year = int(raw_year) if raw_year else 0
+            except ValueError:
+                year = 0
 
-        downloaded = next((p for p in tmp.iterdir() if p.name.startswith("source.")), None)
+        downloaded = next(
+            (p for p in tmp.iterdir() if p.name.startswith("source.") and not p.name.endswith((".part", ".ytdl"))),
+            None,
+        )
         if not downloaded:
             raise RuntimeError("yt-dlp did not produce an audio file")
 
@@ -177,22 +223,38 @@ def convert_youtube_to_calf(url: str, profile: str, output_dir: str, also_mp3: b
         calf_path = out_path / f"{safe_name}.calf"
         stats = encode_wav_to_calf(wav_path, calf_path, profile, title)
 
+        # Embed YouTube artist/album/year metadata into CALF v2 header
+        meta_fields = {"title": title, "artist": artist, "album": album}
+        if year > 0:
+            meta_fields["year"] = year
+        try:
+            meta_out = set_calf_meta(calf_path, **meta_fields)
+            if "bytes" in meta_out:
+                stats["bytes"] = meta_out["bytes"]
+            if "bitrate_kbps" in meta_out:
+                stats["bitrate_kbps"] = meta_out["bitrate_kbps"]
+        except Exception:
+            pass
+
         mp3_path = None
         mp3_actual_bytes = None
         if also_mp3:
             mp3_path = out_path / f"{safe_name}.mp3"
-            subprocess.run(
+            mp3_proc = subprocess.run(
                 [FFMPEG_BIN, "-y", "-i", str(wav_path), "-b:a", "128k", str(mp3_path)],
                 capture_output=True,
                 check=False,
             )
-            if mp3_path.exists():
+            if mp3_proc.returncode == 0 and mp3_path.exists():
                 mp3_actual_bytes = mp3_path.stat().st_size
+            else:
+                mp3_path = None
 
         dur = max(stats["duration_secs"], 0.001)
         mp3_128_est = mp3_actual_bytes or int((128_000 / 8) * dur)
         mp3_192_est = int((192_000 / 8) * dur)
         calf_bytes = stats["bytes"]
+        calf_kbps = round((calf_bytes * 8.0) / (dur * 1000.0), 2)
 
         return {
             "title": title,
@@ -202,7 +264,7 @@ def convert_youtube_to_calf(url: str, profile: str, output_dir: str, also_mp3: b
             "profile": profile,
             "duration_secs": stats["duration_secs"],
             "calf_bytes": calf_bytes,
-            "calf_kbps": stats["bitrate_kbps"],
+            "calf_kbps": calf_kbps,
             "encode_ms": stats["encode_ms"],
             "wav_bytes": wav_bytes,
             "mp3_128_bytes": mp3_128_est,
@@ -215,6 +277,9 @@ def convert_youtube_to_calf(url: str, profile: str, output_dir: str, also_mp3: b
 
 def generate_demo_calf(profile: str, output_dir: str) -> dict:
     """Generate an 8-second stereo musical test WAV and encode it to .calf for instant testing."""
+    profile = (profile or "balanced").strip().lower()
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Invalid profile '{profile}' (must be ultra, balanced, or studio)")
     out_path = Path(os.path.expanduser(output_dir)).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -318,6 +383,19 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
 
+        if path == "/icon.svg":
+            icon_path = APP_DIR / "icon.svg"
+            if not icon_path.exists():
+                icon_path = ROOT_DIR / "docs" / "icon.svg"
+            if icon_path.exists():
+                svg = icon_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(svg)))
+                self.end_headers()
+                self.wfile.write(svg)
+                return
+
         if path == "/api/config":
             cfg = load_config()
             presets = [
@@ -341,6 +419,11 @@ class Handler(BaseHTTPRequestHandler):
                                 "filename": p.name,
                                 "path": str(p),
                                 "title": info.get("title") or p.stem,
+                                "artist": info.get("artist") or "",
+                                "album": info.get("album") or "",
+                                "genre": info.get("genre") or "",
+                                "year": info.get("year") or 0,
+                                "track": info.get("track") or 0,
                                 "bytes": info["bytes"],
                                 "bitrate_kbps": info["bitrate_kbps"],
                                 "duration_secs": info["duration_secs"],
@@ -360,22 +443,67 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "File not found"}, status=404)
                 return
 
-            proc = subprocess.run(
-                [str(CALF_BIN), "decode", str(target), "-"],
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                self._send_json({"error": proc.stderr.decode("utf-8", "ignore")}, status=500)
-                return
+            st = target.stat()
+            cache_key = (str(target), st.st_mtime_ns, st.st_size)
+            wav_bytes = None
+            with _wav_cache_lock:
+                if _wav_cache["key"] == cache_key:
+                    wav_bytes = _wav_cache["bytes"]
 
-            wav_bytes = proc.stdout
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Length", str(len(wav_bytes)))
-            self.send_header("Accept-Ranges", "bytes")
-            self.end_headers()
-            self.wfile.write(wav_bytes)
+            if wav_bytes is None:
+                proc = subprocess.run(
+                    [str(CALF_BIN), "decode", str(target), "-"],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    self._send_json({"error": proc.stderr.decode("utf-8", "ignore")}, status=500)
+                    return
+                wav_bytes = proc.stdout
+                with _wav_cache_lock:
+                    _wav_cache["key"] = cache_key
+                    _wav_cache["bytes"] = wav_bytes
+
+            total_len = len(wav_bytes)
+            range_hdr = self.headers.get("Range")
+            start = 0
+            end = total_len - 1
+            status = HTTPStatus.OK
+
+            if range_hdr and range_hdr.startswith("bytes=") and total_len > 0:
+                spec = range_hdr[6:].split(",")[0].strip()
+                if "-" in spec:
+                    s_part, e_part = spec.split("-", 1)
+                    try:
+                        if s_part == "":
+                            suffix = int(e_part)
+                            start = max(0, total_len - suffix)
+                            end = total_len - 1
+                        else:
+                            start = int(s_part)
+                            end = int(e_part) if e_part else total_len - 1
+                        if start >= total_len or start > end or start < 0:
+                            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            self.send_header("Content-Range", f"bytes */{total_len}")
+                            self.end_headers()
+                            return
+                        end = min(end, total_len - 1)
+                        status = HTTPStatus.PARTIAL_CONTENT
+                    except ValueError:
+                        start, end, status = 0, total_len - 1, HTTPStatus.OK
+
+            chunk = wav_bytes[start : end + 1] if total_len > 0 else b""
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Accept-Ranges", "bytes")
+                if status == HTTPStatus.PARTIAL_CONTENT:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total_len}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         self._send_json({"error": "Not found"}, status=404)
@@ -415,6 +543,9 @@ class Handler(BaseHTTPRequestHandler):
             if not url:
                 self._send_json({"error": "Please enter a YouTube URL."}, status=400)
                 return
+            if profile not in VALID_PROFILES:
+                self._send_json({"error": f"Invalid profile '{profile}'."}, status=400)
+                return
             cfg = load_config()
             out_dir = (body.get("output_dir") or cfg["output_dir"]).strip()
             if out_dir != cfg["output_dir"]:
@@ -428,6 +559,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/demo":
             profile = (body.get("profile") or "balanced").strip().lower()
+            if profile not in VALID_PROFILES:
+                self._send_json({"error": f"Invalid profile '{profile}'."}, status=400)
+                return
             cfg = load_config()
             try:
                 result = generate_demo_calf(profile, cfg["output_dir"])

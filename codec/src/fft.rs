@@ -170,6 +170,51 @@ impl MdctEngine {
     }
 }
 
+/// Build an asymmetric Vorbis transition window of length `2 * long_m` for block switching
+/// between `long_m` (e.g. 1024) and `short_m` (e.g. 256).
+/// - `left_short`: true if preceded by a short block (stop / bridge window)
+/// - `right_short`: true if followed by a short block (start / bridge window)
+/// Satisfies exact Princen-Bradley TDAC with adjacent long and short blocks.
+pub fn build_transition_window(
+    long_win: &[f64],
+    short_win: &[f64],
+    long_m: usize,
+    short_m: usize,
+    left_short: bool,
+    right_short: bool,
+) -> Vec<f64> {
+    debug_assert_eq!(long_win.len(), 2 * long_m);
+    debug_assert_eq!(short_win.len(), 2 * short_m);
+    debug_assert!(long_m >= short_m && (long_m - short_m) % 2 == 0);
+
+    let pad = (long_m - short_m) / 2;
+    let mut w = vec![0.0f64; 2 * long_m];
+
+    // Left half [0 .. long_m]
+    if left_short {
+        // [0..pad] = 0.0
+        w[pad..pad + short_m].copy_from_slice(&short_win[0..short_m]);
+        for v in &mut w[pad + short_m..long_m] {
+            *v = 1.0;
+        }
+    } else {
+        w[0..long_m].copy_from_slice(&long_win[0..long_m]);
+    }
+
+    // Right half [long_m .. 2*long_m]
+    if right_short {
+        for v in &mut w[long_m..long_m + pad] {
+            *v = 1.0;
+        }
+        w[long_m + pad..long_m + pad + short_m].copy_from_slice(&short_win[short_m..2 * short_m]);
+        // [long_m + pad + short_m .. 2*long_m] = 0.0
+    } else {
+        w[long_m..2 * long_m].copy_from_slice(&long_win[long_m..2 * long_m]);
+    }
+
+    w
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +253,72 @@ mod tests {
             }
         }
         assert!(max_err < 1e-5, "TDAC reconstruction error too high: {}", max_err);
+    }
+
+    #[test]
+    fn test_mdct_block_switching_tdac_perfect_reconstruction() {
+        let lm = 1024usize;
+        let sm = 256usize;
+        let pad = (lm - sm) / 2;
+        let long_eng = MdctEngine::new(lm);
+        let short_eng = MdctEngine::new(sm);
+        let win_start = build_transition_window(&long_eng.window, &short_eng.window, lm, sm, false, true);
+        let win_stop = build_transition_window(&long_eng.window, &short_eng.window, lm, sm, true, false);
+        let win_bridge = build_transition_window(&long_eng.window, &short_eng.window, lm, sm, true, true);
+
+        // Sequence of slots: 0=Long, 1=Start, 2=4xShort, 3=Bridge, 4=4xShort, 5=Stop, 6=Long
+        let num_slots = 7usize;
+        let total = (num_slots + 1) * lm;
+        let mut signal = vec![0.0f32; total];
+        for i in 0..total {
+            let t = i as f32 / 44100.0;
+            signal[i] = 0.4 * (2.0 * std::f32::consts::PI * 330.0 * t).sin()
+                + 0.35 * (2.0 * std::f32::consts::PI * 1760.0 * t).cos()
+                + if i >= 2 * lm + 500 && i < 2 * lm + 650 { 0.25 } else { 0.0 };
+        }
+
+        let mut recon = vec![0.0f32; total];
+        let mut spec_l = vec![0.0f32; lm];
+        let mut tb_l = vec![0.0f32; 2 * lm];
+        let mut spec_s = vec![0.0f32; sm];
+        let mut tb_s = vec![0.0f32; 2 * sm];
+
+        let slot_short = [false, false, true, false, true, false, false];
+        for s in 0..num_slots {
+            let pos = s * lm;
+            if slot_short[s] {
+                for k in 0..(lm / sm) {
+                    let st = pos + pad + k * sm;
+                    short_eng.forward(&signal[st..st + 2 * sm], &mut spec_s);
+                    short_eng.inverse(&spec_s, &mut tb_s);
+                    for i in 0..2 * sm {
+                        recon[st + i] += tb_s[i];
+                    }
+                }
+            } else {
+                let prev_s = s > 0 && slot_short[s - 1];
+                let next_s = s + 1 < num_slots && slot_short[s + 1];
+                let win = match (prev_s, next_s) {
+                    (false, false) => &long_eng.window,
+                    (false, true) => &win_start,
+                    (true, false) => &win_stop,
+                    (true, true) => &win_bridge,
+                };
+                long_eng.forward_windowed(&signal[pos..pos + 2 * lm], win, &mut spec_l);
+                long_eng.inverse_windowed(&spec_l, win, &mut tb_l);
+                for i in 0..2 * lm {
+                    recon[pos + i] += tb_l[i];
+                }
+            }
+        }
+
+        let mut max_err = 0.0f32;
+        for i in lm..(total - lm) {
+            let err = (signal[i] - recon[i]).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(max_err < 1e-5, "Block-switching TDAC error too high: {}", max_err);
     }
 }

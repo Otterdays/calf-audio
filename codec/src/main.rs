@@ -1,26 +1,55 @@
-mod bench;
-mod calf;
-mod calf_v1;
-mod fft;
-mod psycho;
-mod rans;
-mod wav;
+use calf_codec::{bench, calf, wav};
 
 use std::env;
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::process;
 use std::time::Instant;
 
-use calf::{decode_calf, encode_calf, read_bytes, read_calf_info, write_bytes, Profile};
+use calf::{decode_calf, encode_calf, read_bytes, read_calf_info, read_calf_info_from_file, write_bytes, Profile};
 use wav::{read_wav, write_wav, write_wav_to_writer};
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_bytes_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let p = Path::new(path);
+    let tmp = p.with_extension("calf.tmp");
+    if write_bytes(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, p).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    write_bytes(p, bytes)
+}
 
 fn print_usage() {
     eprintln!(
-        "Compact Audio Listening Format (CALF v1) Codec\n\
+        "Compact Audio Listening Format (CALF v2) Codec\n\
          Usage:\n\
            calf-codec encode <input.wav> <output.calf> [--profile ultra|balanced|studio] [--title \"...\"]\n\
            calf-codec decode <input.calf> <output.wav | ->\n\
            calf-codec info   <input.calf>\n\
+           calf-codec set-meta <input.calf> <output.calf> [--title \"...\"] [--artist \"...\"] [--album \"...\"] [--genre \"...\"] [--year N] [--track N]\n\
            calf-codec synth-bench\n"
     );
 }
@@ -111,11 +140,7 @@ fn main() {
             let input = &args[2];
             let output = &args[3];
             read_bytes(input).and_then(|bytes| {
-                let wav = if bytes.starts_with(b"CALF") {
-                    calf_v1::decode_v1(&bytes)?
-                } else {
-                    decode_calf(&bytes)?
-                };
+                let wav = decode_calf(&bytes)?;
                 if output == "-" {
                     let stdout = io::stdout();
                     let mut handle = stdout.lock();
@@ -130,18 +155,100 @@ fn main() {
                 print_usage();
                 process::exit(1);
             }
-            read_bytes(&args[2]).and_then(|bytes| {
-                let info = if bytes.starts_with(b"CALF") {
-                    calf_v1::read_v1_info(&bytes)?
-                } else {
-                    read_calf_info(&bytes)?
-                };
+            read_calf_info_from_file(&args[2]).map(|info| {
                 println!(
-                    "{{\"bytes\":{},\"bitrate_kbps\":{:.2},\"duration_secs\":{:.3},\"sample_rate\":{},\"channels\":{},\"profile\":\"{}\",\"title\":{:?}}}",
-                    info.file_bytes, info.bitrate_kbps, info.duration_secs, info.sample_rate, info.channels, info.profile.name(), info.title
+                    "{{\"bytes\":{},\"bitrate_kbps\":{:.2},\"duration_secs\":{:.3},\"sample_rate\":{},\"channels\":{},\"profile\":{},\"title\":{},\"artist\":{},\"album\":{},\"genre\":{},\"year\":{},\"track\":{}}}",
+                    info.file_bytes,
+                    info.bitrate_kbps,
+                    info.duration_secs,
+                    info.sample_rate,
+                    info.channels,
+                    json_escape(info.profile.name()),
+                    json_escape(&info.title),
+                    json_escape(&info.artist),
+                    json_escape(&info.album),
+                    json_escape(&info.genre),
+                    info.year,
+                    info.track
                 );
-                Ok(())
             })
+        }
+        "set-meta" => {
+            if args.len() < 4 {
+                print_usage();
+                process::exit(1);
+            }
+            let input = args[2].clone();
+            let output = args[3].clone();
+            let mut title_o: Option<String> = None;
+            let mut artist_o: Option<String> = None;
+            let mut album_o: Option<String> = None;
+            let mut genre_o: Option<String> = None;
+            let mut year_o: Option<u16> = None;
+            let mut track_o: Option<u16> = None;
+            let mut parse_err: Option<String> = None;
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--title" | "-t" if i + 1 < args.len() => { title_o = Some(args[i + 1].clone()); i += 2; }
+                    "--artist" | "-a" if i + 1 < args.len() => { artist_o = Some(args[i + 1].clone()); i += 2; }
+                    "--album" if i + 1 < args.len() => { album_o = Some(args[i + 1].clone()); i += 2; }
+                    "--genre" | "-g" if i + 1 < args.len() => { genre_o = Some(args[i + 1].clone()); i += 2; }
+                    "--year" if i + 1 < args.len() => {
+                        let s = args[i + 1].trim();
+                        if s.is_empty() {
+                            year_o = Some(0);
+                        } else {
+                            match s.parse::<u16>() {
+                                Ok(v) => year_o = Some(v),
+                                Err(_) => parse_err = Some(format!("Invalid --year value: '{}'", s)),
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--track" if i + 1 < args.len() => {
+                        let s = args[i + 1].trim();
+                        if s.is_empty() {
+                            track_o = Some(0);
+                        } else {
+                            match s.parse::<u16>() {
+                                Ok(v) => track_o = Some(v),
+                                Err(_) => parse_err = Some(format!("Invalid --track value: '{}'", s)),
+                            }
+                        }
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if let Some(err) = parse_err {
+                Err(err)
+            } else {
+                read_bytes(&input).and_then(|bytes| {
+                    let info = read_calf_info(&bytes)?;
+                    let title = title_o.unwrap_or(info.title);
+                    let artist = artist_o.unwrap_or(info.artist);
+                    let album = album_o.unwrap_or(info.album);
+                    let genre = genre_o.unwrap_or(info.genre);
+                    let year = year_o.unwrap_or(info.year);
+                    let track = track_o.unwrap_or(info.track);
+                    let out = calf::set_meta(&bytes, &title, &artist, &album, &genre, year, track)?;
+                    write_bytes_atomic(&output, &out)?;
+                    let new_info = read_calf_info(&out)?;
+                    println!(
+                        "{{\"bytes\":{},\"bitrate_kbps\":{:.2},\"title\":{},\"artist\":{},\"album\":{},\"genre\":{},\"year\":{},\"track\":{}}}",
+                        new_info.file_bytes,
+                        new_info.bitrate_kbps,
+                        json_escape(&new_info.title),
+                        json_escape(&new_info.artist),
+                        json_escape(&new_info.album),
+                        json_escape(&new_info.genre),
+                        new_info.year,
+                        new_info.track
+                    );
+                    Ok(())
+                })
+            }
         }
         "synth-bench" => run_synth_bench(),
         _ => {
