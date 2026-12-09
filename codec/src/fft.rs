@@ -1,25 +1,25 @@
 use std::f64::consts::PI;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Complex {
-    pub re: f64,
-    pub im: f64,
+    pub re: f32,
+    pub im: f32,
 }
 
 impl Complex {
-    #[inline]
-    pub fn new(re: f64, im: f64) -> Self {
+    #[inline(always)]
+    pub fn new(re: f32, im: f32) -> Self {
         Self { re, im }
     }
-    #[inline]
+    #[inline(always)]
     pub fn add(self, o: Self) -> Self {
         Self { re: self.re + o.re, im: self.im + o.im }
     }
-    #[inline]
+    #[inline(always)]
     pub fn sub(self, o: Self) -> Self {
         Self { re: self.re - o.re, im: self.im - o.im }
     }
-    #[inline]
+    #[inline(always)]
     pub fn mul(self, o: Self) -> Self {
         Self {
             re: self.re * o.re - self.im * o.im,
@@ -28,95 +28,104 @@ impl Complex {
     }
 }
 
-/// In-place radix-2 Cooley-Tukey FFT (forward: exp(-2*pi*i*k*n/N)).
-pub fn fft_in_place(buf: &mut [Complex]) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two());
-
-    // Bit-reversal permutation
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let angle = -2.0 * PI / (len as f64);
-        let wlen = Complex::new(angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let mut w = Complex::new(1.0, 0.0);
-            for k in 0..half {
-                let u = buf[start + k];
-                let v = buf[start + k + half].mul(w);
-                buf[start + k] = u.add(v);
-                buf[start + k + half] = u.sub(v);
-                w = w.mul(wlen);
-            }
-        }
-        len <<= 1;
-    }
-}
-
 /// Fast MDCT / IMDCT engine using a Vorbis window (exact Princen-Bradley TDAC)
-/// and O(N log N) radix-2 FFT.
+/// and an M/2-point complex radix-2 FFT (4x smaller than a 2M-point FFT) with
+/// precomputed twiddle and bit-reversal tables.
 pub struct MdctEngine {
     pub m: usize,        // hop size (number of spectral bins), e.g. 1024
     pub n: usize,        // window size = 2 * m, e.g. 2048
-    pub window: Vec<f64>,
-    fwd_pre: Vec<Complex>,
-    fwd_post: Vec<Complex>,
-    inv_pre: Vec<Complex>,
-    inv_post: Vec<Complex>,
+    pub window: Vec<f32>,
+    n4: usize,           // m / 2 = N / 4 (complex FFT length)
+    bitrev: Vec<u16>,
+    /// Packed radix-2 FFT twiddles per stage: stage of half-size `half` starts at offset `half - 1`.
+    fft_twiddles: Vec<Complex>,
+    /// Symmetric DCT-IV pre/post twiddles: exp(-i * pi / m * (q + 0.125)), length m / 2.
+    dct_twiddles: Vec<Complex>,
 }
 
 impl MdctEngine {
     pub fn new(m: usize) -> Self {
         let n = 2 * m;
-        assert!(n.is_power_of_two());
+        assert!(m >= 4 && m.is_power_of_two());
+        let n4 = m / 2;
 
         // Vorbis window: w[i] = sin(pi/2 * sin^2(pi * (i + 0.5) / N))
         // Satisfies w[i]^2 + w[i + M]^2 = 1 analytically with -18 dB/oct sidelobes.
         let mut window = Vec::with_capacity(n);
         for i in 0..n {
             let s = (PI * (i as f64 + 0.5) / (n as f64)).sin();
-            window.push((0.5 * PI * s * s).sin());
+            window.push((0.5 * PI * s * s).sin() as f32);
         }
 
-        let n0 = 0.5 + (m as f64) * 0.5;
-        let mut fwd_pre = Vec::with_capacity(n);
-        for i in 0..n {
-            let theta = -PI * (i as f64) / (n as f64);
-            fwd_pre.push(Complex::new(theta.cos(), theta.sin()));
+        // Precompute bit-reversal table for length n4
+        let bits = n4.trailing_zeros();
+        let mut bitrev = Vec::with_capacity(n4);
+        for i in 0..n4 {
+            bitrev.push((i.reverse_bits() >> (usize::BITS - bits)) as u16);
         }
 
-        let mut fwd_post = Vec::with_capacity(m);
-        for k in 0..m {
-            let theta = -PI * n0 * (k as f64 + 0.5) / (m as f64);
-            fwd_post.push(Complex::new(theta.cos(), theta.sin()));
+        // Precompute radix-2 forward FFT twiddles for all stages: total n4 - 1 entries.
+        let mut fft_twiddles = Vec::with_capacity(n4);
+        let mut half = 1usize;
+        while half < n4 {
+            let len = half << 1;
+            let step = -2.0 * PI / (len as f64);
+            for k in 0..half {
+                let angle = step * (k as f64);
+                fft_twiddles.push(Complex::new(angle.cos() as f32, angle.sin() as f32));
+            }
+            half <<= 1;
         }
 
-        let mut inv_pre = Vec::with_capacity(m);
-        for k in 0..m {
-            let theta = -PI * n0 * (k as f64) / (m as f64);
-            inv_pre.push(Complex::new(theta.cos(), theta.sin()));
+        // Precompute symmetric DCT-IV twiddles: exp(-i * (pi / m) * (q + 0.125))
+        let mut dct_twiddles = Vec::with_capacity(n4);
+        for q in 0..n4 {
+            let theta = -PI * (q as f64 + 0.125) / (m as f64);
+            dct_twiddles.push(Complex::new(theta.cos() as f32, theta.sin() as f32));
         }
 
-        let mut inv_post = Vec::with_capacity(n);
-        for i in 0..n {
-            let theta = -PI * (i as f64 + n0) / (n as f64);
-            inv_post.push(Complex::new(theta.cos(), theta.sin()));
+        Self {
+            m,
+            n,
+            window,
+            n4,
+            bitrev,
+            fft_twiddles,
+            dct_twiddles,
+        }
+    }
+
+    #[inline]
+    fn fft_n4(&self, buf: &mut [Complex]) {
+        let n4 = self.n4;
+        debug_assert_eq!(buf.len(), n4);
+
+        // Bit-reversal permutation
+        for i in 0..n4 {
+            let j = self.bitrev[i] as usize;
+            if i < j {
+                buf.swap(i, j);
+            }
         }
 
-        Self { m, n, window, fwd_pre, fwd_post, inv_pre, inv_post }
+        // Radix-2 butterflies using precomputed twiddle table
+        let mut half = 1usize;
+        let mut tw_off = 0usize;
+        while half < n4 {
+            let len = half << 1;
+            let tw = &self.fft_twiddles[tw_off..tw_off + half];
+            for chunk in buf.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(half);
+                for k in 0..half {
+                    let u = lo[k];
+                    let v = hi[k].mul(tw[k]);
+                    lo[k] = u.add(v);
+                    hi[k] = u.sub(v);
+                }
+            }
+            tw_off += half;
+            half = len;
+        }
     }
 
     /// Forward MDCT: 2M time samples -> M spectral coefficients (built-in Vorbis window).
@@ -125,22 +134,53 @@ impl MdctEngine {
     }
 
     /// Forward MDCT with a caller-supplied analysis window (block-switching transitions).
-    pub fn forward_windowed(&self, input: &[f32], window: &[f64], out: &mut [f32]) {
+    /// Computes the exact MDCT via folding to an M-point DCT-IV and an M/2-point complex FFT.
+    pub fn forward_windowed(&self, input: &[f32], window: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), self.n);
         debug_assert_eq!(window.len(), self.n);
         debug_assert_eq!(out.len(), self.m);
 
-        let mut buf = vec![Complex::new(0.0, 0.0); self.n];
-        for i in 0..self.n {
-            let w_x = (input[i] as f64) * window[i];
-            buf[i] = Complex::new(w_x * self.fwd_pre[i].re, w_x * self.fwd_pre[i].im);
+        if self.n4 <= 512 {
+            let mut stack_buf = [Complex::default(); 512];
+            self.forward_inner(input, window, out, &mut stack_buf[..self.n4]);
+        } else {
+            let mut heap_buf = vec![Complex::default(); self.n4];
+            self.forward_inner(input, window, out, &mut heap_buf);
+        }
+    }
+
+    #[inline]
+    fn forward_inner(&self, input: &[f32], window: &[f32], out: &mut [f32], z: &mut [Complex]) {
+        let m = self.m;
+        let n4 = self.n4;
+        let n34 = 3 * n4;
+
+        // Fold windowed 2M input directly into complex M/2 pre-twiddled vector:
+        //   u[t]         = -x[3*N4 - 1 - t] - x[3*N4 + t]   for t in 0..N4
+        //   u[M - 1 - t] =  x[N4 - 1 - t]   - x[N4 + t]     for t in 0..N4
+        // Pack (u[2q], u[M - 1 - 2q]) for q in 0..N4:
+        //   For q < N4/2: 2q < N4 (in first half of u), M - 1 - 2q >= N4 (in second half of u)
+        //   For q >= N4/2: 2q >= N4 (in second half of u), M - 1 - 2q < N4 (in first half of u)
+        let n8 = n4 / 2;
+        for q in 0..n8 {
+            let t = 2 * q;
+            let re = -input[n34 - 1 - t] * window[n34 - 1 - t] - input[n34 + t] * window[n34 + t];
+            let im = input[n4 - 1 - t] * window[n4 - 1 - t] - input[n4 + t] * window[n4 + t];
+            z[q] = Complex::new(re, im).mul(self.dct_twiddles[q]);
+        }
+        for q in n8..n4 {
+            let t = m - 1 - 2 * q; // t in 0..N4 (odd indices)
+            let re = input[n4 - 1 - t] * window[n4 - 1 - t] - input[n4 + t] * window[n4 + t];
+            let im = -input[n34 - 1 - t] * window[n34 - 1 - t] - input[n34 + t] * window[n34 + t];
+            z[q] = Complex::new(re, im).mul(self.dct_twiddles[q]);
         }
 
-        fft_in_place(&mut buf);
+        self.fft_n4(z);
 
-        for k in 0..self.m {
-            let c = buf[k].mul(self.fwd_post[k]);
-            out[k] = c.re as f32;
+        for r in 0..n4 {
+            let c = z[r].mul(self.dct_twiddles[r]);
+            out[2 * r] = c.re;
+            out[m - 1 - 2 * r] = -c.im;
         }
     }
 
@@ -150,22 +190,59 @@ impl MdctEngine {
     }
 
     /// Inverse MDCT with a caller-supplied synthesis window.
-    pub fn inverse_windowed(&self, spec: &[f32], window: &[f64], out: &mut [f32]) {
+    pub fn inverse_windowed(&self, spec: &[f32], window: &[f32], out: &mut [f32]) {
         debug_assert_eq!(spec.len(), self.m);
+        debug_assert_eq!(window.len(), self.n);
         debug_assert_eq!(out.len(), self.n);
 
-        let mut buf = vec![Complex::new(0.0, 0.0); self.n];
-        for k in 0..self.m {
-            let s = spec[k] as f64;
-            buf[k] = Complex::new(s * self.inv_pre[k].re, s * self.inv_pre[k].im);
+        if self.n4 <= 512 {
+            let mut stack_buf = [Complex::default(); 512];
+            self.inverse_inner(spec, window, out, &mut stack_buf[..self.n4]);
+        } else {
+            let mut heap_buf = vec![Complex::default(); self.n4];
+            self.inverse_inner(spec, window, out, &mut heap_buf);
+        }
+    }
+
+    #[inline]
+    fn inverse_inner(&self, spec: &[f32], window: &[f32], out: &mut [f32], z: &mut [Complex]) {
+        let m = self.m;
+        let n4 = self.n4;
+        let n34 = 3 * n4;
+        let scale = 2.0 / (m as f32);
+
+        // Pre-twiddle spectral coefficients for length-M DCT-IV
+        for q in 0..n4 {
+            let re = spec[2 * q];
+            let im = spec[m - 1 - 2 * q];
+            z[q] = Complex::new(re, im).mul(self.dct_twiddles[q]);
         }
 
-        fft_in_place(&mut buf);
+        self.fft_n4(z);
 
-        let scale = 2.0 / (self.m as f64);
-        for i in 0..self.n {
-            let c = buf[i].mul(self.inv_post[i]);
-            out[i] = (c.re * scale * window[i]) as f32;
+        // Post-twiddle and unfold directly into windowed 2M time-domain output:
+        //   u[2r]          =  c.re * scale
+        //   u[M - 1 - 2r]  = -c.im * scale
+        let n8 = n4 / 2;
+        for r in 0..n8 {
+            let c = z[r].mul(self.dct_twiddles[r]);
+            let u_lo = c.re * scale;      // u[2r], 2r < N4
+            let u_hi = -c.im * scale;     // u[M - 1 - 2r]
+            let t = 2 * r;
+            out[n4 - 1 - t] = u_hi * window[n4 - 1 - t];
+            out[n4 + t] = -u_hi * window[n4 + t];
+            out[n34 - 1 - t] = -u_lo * window[n34 - 1 - t];
+            out[n34 + t] = -u_lo * window[n34 + t];
+        }
+        for r in n8..n4 {
+            let c = z[r].mul(self.dct_twiddles[r]);
+            let u_hi = c.re * scale;      // u[2r] = u[M - 1 - t]
+            let u_lo = -c.im * scale;     // u[M - 1 - 2r] = u[t]
+            let t = m - 1 - 2 * r;
+            out[n4 - 1 - t] = u_hi * window[n4 - 1 - t];
+            out[n4 + t] = -u_hi * window[n4 + t];
+            out[n34 - 1 - t] = -u_lo * window[n34 - 1 - t];
+            out[n34 + t] = -u_lo * window[n34 + t];
         }
     }
 }
@@ -176,19 +253,19 @@ impl MdctEngine {
 /// - `right_short`: true if followed by a short block (start / bridge window)
 /// Satisfies exact Princen-Bradley TDAC with adjacent long and short blocks.
 pub fn build_transition_window(
-    long_win: &[f64],
-    short_win: &[f64],
+    long_win: &[f32],
+    short_win: &[f32],
     long_m: usize,
     short_m: usize,
     left_short: bool,
     right_short: bool,
-) -> Vec<f64> {
+) -> Vec<f32> {
     debug_assert_eq!(long_win.len(), 2 * long_m);
     debug_assert_eq!(short_win.len(), 2 * short_m);
     debug_assert!(long_m >= short_m && (long_m - short_m) % 2 == 0);
 
     let pad = (long_m - short_m) / 2;
-    let mut w = vec![0.0f64; 2 * long_m];
+    let mut w = vec![0.0f32; 2 * long_m];
 
     // Left half [0 .. long_m]
     if left_short {
@@ -218,6 +295,48 @@ pub fn build_transition_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mdct_matches_naive_reference() {
+        let m = 64;
+        let n = 2 * m;
+        let engine = MdctEngine::new(m);
+        let input: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin() + 0.5 * (i as f32 * 1.13).cos()).collect();
+
+        let mut fast_spec = vec![0.0f32; m];
+        engine.forward(&input, &mut fast_spec);
+
+        let n0 = 0.5 + (m as f64) * 0.5;
+        let mut ref_spec = vec![0.0f32; m];
+        for k in 0..m {
+            let mut sum = 0.0f64;
+            for j in 0..n {
+                let w_x = (input[j] as f64) * (engine.window[j] as f64);
+                let angle = PI / (m as f64) * (j as f64 + n0) * (k as f64 + 0.5);
+                sum += w_x * angle.cos();
+            }
+            ref_spec[k] = sum as f32;
+        }
+
+        let max_fwd_err = fast_spec.iter().zip(ref_spec.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_fwd_err < 1e-4, "Forward MDCT mismatch vs naive reference: {max_fwd_err}");
+
+        let mut fast_time = vec![0.0f32; n];
+        engine.inverse(&ref_spec, &mut fast_time);
+
+        let mut ref_time = vec![0.0f32; n];
+        for j in 0..n {
+            let mut sum = 0.0f64;
+            for k in 0..m {
+                let angle = PI / (m as f64) * (j as f64 + n0) * (k as f64 + 0.5);
+                sum += (ref_spec[k] as f64) * angle.cos();
+            }
+            ref_time[j] = (sum * (2.0 / m as f64) * (engine.window[j] as f64)) as f32;
+        }
+
+        let max_inv_err = fast_time.iter().zip(ref_time.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_inv_err < 1e-4, "Inverse MDCT mismatch vs naive reference: {max_inv_err}");
+    }
 
     #[test]
     fn test_mdct_tdac_perfect_reconstruction() {

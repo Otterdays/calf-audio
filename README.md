@@ -14,7 +14,7 @@
 
 CALF Audio is a small desktop app for turning a YouTube video into an audio file in the project's own `.calf` format. It includes a local browser interface as an alternative to the desktop window. Converted files can be played from the app, and the standalone Rust codec can also encode WAV files, decode `.calf` files, and inspect file metadata.
 
-The repository also contains an early Flutter player project in `player/`. It is a separate work in progress; the main supported workflow today is the desktop converter.
+The repository also includes a Flutter + Rust `.calf` music player in `player/` supporting Linux desktop and Android.
 
 ### What the app does
 
@@ -76,6 +76,23 @@ Open [http://127.0.0.1:8765](http://127.0.0.1:8765) in a browser on the same com
 
 Use **Run 8s Synth Test** in the desktop app to create a local sample without downloading a video. YouTube availability and access restrictions are controlled by YouTube and may affect downloads.
 
+## Android & Desktop Player (`player/`)
+
+In addition to the converter app, `player/` provides a dedicated Flutter player backed by the Rust `calf_core` audio engine (`cpal` on Linux, Oboe/AAudio on Android):
+
+```bash
+# Launch Linux desktop player
+./player/run_player.sh
+
+# Build Android APK (requires Flutter + Android SDK/NDK)
+./player/build_android.sh --release
+
+# Install on a connected Android device
+adb install -r player/app/build/app/outputs/flutter-apk/app-release.apk
+```
+
+On Android, you can convert YouTube URLs to `.calf` directly on-device, toggle saving to `Downloads/CALF` or a custom folder in **Settings**, tap **Import** to add existing `.calf` files, or open `.calf` files directly from the Android Files app. See [player/README.md](player/README.md) for build options and environment variables.
+
 ## Command-line codec
 
 The Rust codec can be used independently of the graphical app. From the project root:
@@ -102,7 +119,7 @@ The CLI also supports `set-meta` for editing metadata and `synth-bench` for its 
 - `codec/` — Rust `.calf` encoder, decoder, and command-line tools.
 - `web/` — Browser UI served locally by `app/server.py`.
 - `docs/` — Static project landing page and logo.
-- `player/` — Early Flutter player and Rust audio core scaffold; see [ROADMAP.md](ROADMAP.md).
+- `player/` — Flutter desktop & Android player backed by the Rust `calf_core` audio engine; see [player/README.md](player/README.md) and [ROADMAP.md](ROADMAP.md).
 - `run.sh` — Builds the codec when needed and launches the desktop app.
 
 ## Technical details
@@ -111,4 +128,4 @@ The application pipeline downloads audio with `yt-dlp`, uses FFmpeg to convert i
 
 The codec is implemented in Rust and includes a windowed transform, psychoacoustic analysis, stereo coding, bandwidth reconstruction tools, and entropy coding. These internals and quality/size tradeoffs are evolving; see `codec/src/` for the implementation.
 
-The `player/` scaffold uses Flutter for its interface and a Rust FFI core for decoding and audio output. Its roadmap includes streaming decode, seek improvements, mobile builds, and release packaging.
+The `player/` app uses Flutter for its interface and a Rust FFI core (`calf_core`) for decoding and audio output on Linux desktop and Android. Remaining roadmap items include streaming decode, iOS packaging, and mobile background/lock-screen playback controls.

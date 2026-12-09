@@ -6,6 +6,7 @@ __pycache__/
 
 # Rust build output (root codec and nested player core)
 **/target/
+player/app/android/app/src/main/jniLibs/
 
 # Flutter / Dart generated files and local IDE state
 **/.dart_tool/

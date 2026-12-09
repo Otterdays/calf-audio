@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub struct WavData {
@@ -63,9 +63,10 @@ pub fn read_wav<P: AsRef<Path>>(path: P) -> Result<WavData, String> {
                 break;
             }
         } else {
-            let skip = size + (size & 1);
-            let mut junk = vec![0u8; skip];
-            let _ = r.read_exact(&mut junk);
+            let skip = (size + (size & 1)) as i64;
+            if r.seek(SeekFrom::Current(skip)).is_err() {
+                break;
+            }
         }
     }
 

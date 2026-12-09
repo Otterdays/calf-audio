@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::fft::{build_transition_window, MdctEngine};
 use crate::psycho::PsychoModel;
@@ -27,20 +28,42 @@ struct FrameDesc {
 }
 
 pub fn transient_energy(padded: &[Vec<f32>], pos: usize, prev: &mut f32) -> bool {
-    let start = (pos + SHORT_PAD).min(padded[0].len());
-    let end = (start + HOP_SIZE).min(padded[0].len());
-    let mut e = 0.0f32;
-    for ch in 0..padded.len() {
-        for i in start..end {
-            let x = padded[ch][i];
-            e += x * x;
-        }
+    let len = padded[0].len();
+    let start = (pos + SHORT_PAD).min(len);
+    let end = (start + HOP_SIZE).min(len);
+    if end <= start {
+        return false;
     }
-    let n = (end - start).max(1) as f32;
-    let cur = e / n;
-    let is = *prev > 1e-7 && cur > *prev * 16.0;
-    *prev = cur;
-    is
+
+    // Analyze 4 sub-frames of SHORT_M (256) samples using high-pass (first-difference) energy
+    // so sharp percussive attacks (hi-hats, snares, plucks) over sustained bass/pads trigger
+    // short blocks cleanly without false-triggering on slow chord swells.
+    let mut prev_sub = *prev;
+    let mut is_transient = false;
+    let mut s = start;
+    while s < end {
+        let sub_end = (s + SHORT_M).min(end);
+        let n = (sub_end - s).max(1) as f32;
+        let mut hp_e = 0.0f32;
+        for ch in 0..padded.len() {
+            let chan = &padded[ch];
+            let mut prev_x = if s > 0 { chan[s - 1] } else { 0.0 };
+            for &x in &chan[s..sub_end] {
+                let d = x - prev_x;
+                hp_e += d * d;
+                prev_x = x;
+            }
+        }
+        let cur = hp_e / n;
+        // Require both a sharp relative jump (>= 14x) and audible high-pass energy above floor
+        if cur > 1e-4 && cur > prev_sub.max(1e-6) * 14.0 {
+            is_transient = true;
+        }
+        prev_sub = cur;
+        s = sub_end;
+    }
+    *prev = prev_sub;
+    is_transient
 }
 
 /// Quality profiles targeting <= 50% of MP3 bitrate with high perceptual fidelity.
@@ -136,14 +159,70 @@ pub struct CalfInfo {
     pub bitrate_kbps: f64,
 }
 
+static STEP_LUT: OnceLock<[f32; 64]> = OnceLock::new();
+static HBE_LUT: OnceLock<[f32; 32]> = OnceLock::new();
+static POW43_LUT: OnceLock<[f32; 512]> = OnceLock::new();
+static PAN_GAIN_LUT: OnceLock<[(f32, f32); 32]> = OnceLock::new();
+
+#[inline]
+fn step_lut() -> &'static [f32; 64] {
+    STEP_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 64];
+        for i in 1..64 {
+            t[i] = 2.0f32.powf(((i as f32) - 34.0) * 0.25);
+        }
+        t
+    })
+}
+
+#[inline]
+fn hbe_lut() -> &'static [f32; 32] {
+    HBE_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 32];
+        for i in 1..32 {
+            t[i] = 2.0f32.powf(((i as f32) - 22.0) * 0.33333334);
+        }
+        t
+    })
+}
+
+#[inline]
+fn pow43_lut() -> &'static [f32; 512] {
+    POW43_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 512];
+        for i in 1..512 {
+            t[i] = (i as f32).powf(4.0 / 3.0);
+        }
+        t
+    })
+}
+
+#[inline]
+fn pan_gain_lut() -> &'static [(f32, f32); 32] {
+    PAN_GAIN_LUT.get_or_init(|| {
+        let sqrt2 = std::f32::consts::SQRT_2;
+        let mut t = [(0.0f32, 0.0f32); 32];
+        for i in 0..32 {
+            let angle = (i as f32 / 31.0) * std::f32::consts::FRAC_PI_2;
+            t[i] = (angle.cos() * sqrt2, angle.sin() * sqrt2);
+        }
+        t
+    })
+}
+
+#[inline]
+fn dequant_pow43(mag: u32, lut: &[f32; 512]) -> f32 {
+    if (mag as usize) < 512 {
+        lut[mag as usize]
+    } else {
+        (mag as f32).powf(4.0 / 3.0)
+    }
+}
+
 #[inline]
 pub fn step_from_idx(idx: u8) -> f32 {
-    if idx == 0 {
-        0.0
-    } else {
-        // 1.5 dB step resolution across 63 levels (94.5 dB range)
-        2.0f32.powf(((idx as f32) - 34.0) * 0.25)
-    }
+    // 1.5 dB step resolution across 63 levels (94.5 dB range)
+    step_lut()[(idx & 63) as usize]
 }
 
 #[inline]
@@ -157,12 +236,8 @@ pub fn idx_from_step(step: f32) -> u8 {
 
 #[inline]
 pub fn energy_from_hbe_idx(idx: u8) -> f32 {
-    if idx == 0 {
-        0.0
-    } else {
-        // 2.0 dB RMS steps across 31 levels
-        2.0f32.powf(((idx as f32) - 22.0) * 0.33333334)
-    }
+    // 2.0 dB RMS steps across 31 levels
+    hbe_lut()[(idx & 31) as usize]
 }
 
 #[inline]
@@ -255,22 +330,31 @@ impl<'a> SignReader<'a> {
     }
 }
 
-/// Quantize a single band's MDCT coefficients using 0.75-power dead-zone companding.
-/// Returns (scale_idx, pnf_level, quantized_coeffs).
-pub fn quantize_band(
+/// Quantize a single band's MDCT coefficients into `q_out` using 0.75-power dead-zone companding.
+/// Returns (scale_idx, pnf_level). Zero heap allocations.
+pub fn quantize_band_into(
     spec: &[f32],
     mask_thresh: f32,
     tonality: f32,
     profile: Profile,
     allow_pnf: bool,
-) -> (u8, u8, Vec<i32>) {
+    q_out: &mut [i32],
+) -> (u8, u8) {
     let n = spec.len();
-    let band_energy: f32 = spec.iter().map(|&x| x * x).sum();
-    let max_abs = spec.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+    debug_assert_eq!(q_out.len(), n);
+    let mut band_energy = 0.0f32;
+    let mut max_abs = 0.0f32;
+    for &x in spec {
+        band_energy += x * x;
+        let ax = x.abs();
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
 
     // If completely masked or silent, skip coding bins!
     if max_abs < 1e-5 || band_energy < mask_thresh * 0.25 {
-        return (0, 0, vec![0; n]);
+        return (0, 0);
     }
 
     // Target quantization step from perceptual masking threshold
@@ -279,7 +363,9 @@ pub fn quantize_band(
     let mut step = (noise_per_bin * profile.quant_scale() * tonal_boost).max(1e-4);
 
     // Prevent runaway quantized integers (> 400) on extreme peaks
-    let min_step_for_peak = max_abs / 300.0f32.powf(4.0 / 3.0);
+    // 300.0^(4/3) = 2008.29885...
+    const PEAK_DIV: f32 = 2008.2988;
+    let min_step_for_peak = max_abs / PEAK_DIV;
     if step < min_step_for_peak {
         step = min_step_for_peak;
     }
@@ -289,26 +375,27 @@ pub fn quantize_band(
     let inv_step = 1.0 / q_step;
     let bias = profile.deadzone_bias();
 
-    let mut q = Vec::with_capacity(n);
     let mut zero_energy = 0.0f32;
     let mut zero_count = 0usize;
     let mut nonzero_count = 0usize;
 
-    for &x in spec {
-        let u = (x.abs() * inv_step).powf(0.75);
-        let mag = (u + bias).floor() as i32;
+    for (dst, &x) in q_out.iter_mut().zip(spec.iter()) {
+        // x^0.75 = sqrt(x) * sqrt(sqrt(x)) — two hardware sqrt instructions instead of libm powf
+        let s = (x.abs() * inv_step).sqrt();
+        let u = s * s.sqrt();
+        let mag = (u + bias) as i32;
         if mag == 0 {
-            q.push(0);
+            *dst = 0;
             zero_energy += x * x;
             zero_count += 1;
         } else {
             nonzero_count += 1;
-            q.push(if x < 0.0 { -mag } else { mag });
+            *dst = if x < 0.0 { -mag } else { mag };
         }
     }
 
     if nonzero_count == 0 && !allow_pnf {
-        return (0, 0, vec![0; n]);
+        return (0, 0);
     }
 
     // Perceptual Noise Filling level for zeroed bins
@@ -322,9 +409,23 @@ pub fn quantize_band(
     };
 
     if nonzero_count == 0 && pnf_level == 0 {
-        return (0, 0, vec![0; n]);
+        return (0, 0);
     }
 
+    (scale_idx, pnf_level)
+}
+
+/// Quantize a single band's MDCT coefficients using 0.75-power dead-zone companding.
+/// Returns (scale_idx, pnf_level, quantized_coeffs).
+pub fn quantize_band(
+    spec: &[f32],
+    mask_thresh: f32,
+    tonality: f32,
+    profile: Profile,
+    allow_pnf: bool,
+) -> (u8, u8, Vec<i32>) {
+    let mut q = vec![0i32; spec.len()];
+    let (scale_idx, pnf_level) = quantize_band_into(spec, mask_thresh, tonality, profile, allow_pnf, &mut q);
     (scale_idx, pnf_level, q)
 }
 
@@ -516,6 +617,14 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
     let mut spec_r = vec![0.0f32; HOP_SIZE];
     let mut spec_m = vec![0.0f32; HOP_SIZE];
     let mut spec_s = vec![0.0f32; HOP_SIZE];
+    let mut q_buf = vec![0i32; HOP_SIZE];
+    let max_nb = psycho_long.bands.len().max(psycho_short.bands.len());
+    let mut m_e = vec![0.0f32; max_nb];
+    let mut m_mask = vec![0.0f32; max_nb];
+    let mut m_tonal = vec![0.0f32; max_nb];
+    let mut s_e = vec![0.0f32; max_nb];
+    let mut s_mask = vec![0.0f32; max_nb];
+    let mut s_tonal = vec![0.0f32; max_nb];
 
     // Process in superblocks of 64 frames.
     let mut frame_i = 0usize;
@@ -571,24 +680,66 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
                     spec_m[k] = (spec_l[k] + spec_r[k]) * inv_sqrt2;
                     spec_s[k] = (spec_l[k] - spec_r[k]) * inv_sqrt2;
                 }
+                // Intensity Stereo energy conservation:
+                // Decoder reconstructs L = M * cos(angle) * sqrt(2), R = M * sin(angle) * sqrt(2),
+                // so total reconstructed energy is 2 * E(M). Normalize M in IS bands so
+                // E(M) = (E(L) + E(R)) / 2, preventing +3 dB boost on in-phase stereo and
+                // dropouts on anti-phase stereo (100% CAL2 bitstream-compatible).
+                for b in is_start_band..nb {
+                    let band = &psycho.bands[b];
+                    let mut el = 0.0f32;
+                    let mut er = 0.0f32;
+                    let mut em = 0.0f32;
+                    for k in band.start_bin..band.end_bin {
+                        el += spec_l[k] * spec_l[k];
+                        er += spec_r[k] * spec_r[k];
+                        em += spec_m[k] * spec_m[k];
+                    }
+                    let target_em = (el + er) * 0.5;
+                    if target_em > 1e-12 {
+                        if em >= target_em * 0.25 {
+                            let gain = (target_em / em).sqrt();
+                            for k in band.start_bin..band.end_bin {
+                                spec_m[k] *= gain;
+                            }
+                        } else {
+                            // Anti-phase cancellation in L+R: fall back to the stronger channel
+                            let (src, src_e) = if el >= er { (&spec_l, el) } else { (&spec_r, er) };
+                            if src_e > 1e-12 {
+                                let gain = (target_em / src_e).sqrt();
+                                for k in band.start_bin..band.end_bin {
+                                    spec_m[k] = src[k] * gain;
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 spec_m[..m].copy_from_slice(&spec_l[..m]);
             }
 
             meta_stream.push(fd.block_type);
 
-            let (_m_e, m_mask, m_tonal) = psycho.compute_masking(&spec_m[..m], fd.transient);
+            psycho.compute_masking_into(
+                &spec_m[..m],
+                fd.transient,
+                &mut m_e[..nb],
+                &mut m_mask[..nb],
+                &mut m_tonal[..nb],
+            );
 
             // Mid channel
             for b in 0..hbe_start_band {
                 let band = &psycho.bands[b];
                 let allow_pnf = b >= pnf_start_band;
-                let (scale_idx, pnf, q) = quantize_band(
+                let n = band.end_bin - band.start_bin;
+                let (scale_idx, pnf) = quantize_band_into(
                     &spec_m[band.start_bin..band.end_bin],
                     m_mask[b],
                     m_tonal[b],
                     profile,
                     allow_pnf,
+                    &mut q_buf[..n],
                 );
                 meta_stream.push(zigzag_enc(scale_idx as i32 - prev_m_scale[b]));
                 prev_m_scale[b] = scale_idx as i32;
@@ -596,23 +747,31 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
                     if allow_pnf {
                         meta_stream.push(pnf);
                     }
-                    emit_coeffs(&q, &mut mag_stream, &mut sign_writer, &mut escape_stream);
+                    emit_coeffs(&q_buf[..n], &mut mag_stream, &mut sign_writer, &mut escape_stream);
                 }
             }
 
             if channels == 2 {
-                let (_s_e, s_mask, s_tonal) = psycho.compute_masking(&spec_s[..m], fd.transient);
+                psycho.compute_masking_into(
+                    &spec_s[..m],
+                    fd.transient,
+                    &mut s_e[..nb],
+                    &mut s_mask[..nb],
+                    &mut s_tonal[..nb],
+                );
                 let side_end = is_start_band.min(hbe_start_band);
                 for b in 0..side_end {
                     let band = &psycho.bands[b];
                     let allow_pnf = b >= pnf_start_band;
                     let joint_mask = s_mask[b].max(m_mask[b] * 0.5);
-                    let (scale_idx, pnf, q) = quantize_band(
+                    let n = band.end_bin - band.start_bin;
+                    let (scale_idx, pnf) = quantize_band_into(
                         &spec_s[band.start_bin..band.end_bin],
                         joint_mask,
                         s_tonal[b],
                         profile,
                         allow_pnf,
+                        &mut q_buf[..n],
                     );
                     meta_stream.push(zigzag_enc(scale_idx as i32 - prev_s_scale[b]));
                     prev_s_scale[b] = scale_idx as i32;
@@ -620,7 +779,7 @@ pub fn encode_calf(wav: &WavData, profile: Profile, title: &str) -> Result<Vec<u
                         if allow_pnf {
                             meta_stream.push(pnf);
                         }
-                        emit_coeffs(&q, &mut mag_stream, &mut sign_writer, &mut escape_stream);
+                        emit_coeffs(&q_buf[..n], &mut mag_stream, &mut sign_writer, &mut escape_stream);
                     }
                 }
 
@@ -815,7 +974,9 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
     if pos > data.len() { return Err("Truncated metadata".into()); }
 
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-    let sqrt2 = std::f32::consts::SQRT_2;
+    let p43 = pow43_lut();
+    let pan_lut = pan_gain_lut();
+    const SQRT_3: f32 = 1.7320508;
     let mut rng_state: u32 = 0x51A7_C0DE;
 
     // Precompute MDCT engines, transition windows, and psychoacoustic models ONCE.
@@ -962,11 +1123,12 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
                     let n = band.end_bin - band.start_bin;
                     read_coeffs(n, &mag_stream, &mut mag_pos, &mut sign_reader, escape_stream, &mut esc_pos, &mut q_buf[..n])?;
                     let step = step_from_idx(scale_idx);
-                    let noise_amp = (pnf as f32 / 5.5) * step * 1.15;
+                    // xorshift32 is uniform on [-1, 1] (RMS = 1/sqrt(3)), so scale by sqrt(3) to match zero_rms
+                    let noise_amp = (pnf as f32 / 5.5) * step * SQRT_3;
                     for j in 0..n {
                         let qv = q_buf[j];
                         if qv != 0 {
-                            let mag = (qv.abs() as f32).powf(4.0 / 3.0) * step;
+                            let mag = dequant_pow43(qv.unsigned_abs(), p43) * step;
                             spec_m[band.start_bin + j] = if qv < 0 { -mag } else { mag };
                         } else if pnf > 0 {
                             spec_m[band.start_bin + j] = xorshift32(&mut rng_state) * noise_amp;
@@ -996,11 +1158,11 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
                         let n = band.end_bin - band.start_bin;
                         read_coeffs(n, &mag_stream, &mut mag_pos, &mut sign_reader, escape_stream, &mut esc_pos, &mut q_buf[..n])?;
                         let step = step_from_idx(scale_idx);
-                        let noise_amp = (pnf as f32 / 5.5) * step * 1.15;
+                        let noise_amp = (pnf as f32 / 5.5) * step * SQRT_3;
                         for j in 0..n {
                             let qv = q_buf[j];
                             if qv != 0 {
-                                let mag = (qv.abs() as f32).powf(4.0 / 3.0) * step;
+                                let mag = dequant_pow43(qv.unsigned_abs(), p43) * step;
                                 spec_s[band.start_bin + j] = if qv < 0 { -mag } else { mag };
                             } else if pnf > 0 {
                                 spec_s[band.start_bin + j] = xorshift32(&mut rng_state) * noise_amp;
@@ -1042,10 +1204,22 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
                 let target_rms = energy_from_hbe_idx(h_idx);
                 if target_rms > 0.0 {
                     let n = band.end_bin - band.start_bin;
+                    // Compute source patch RMS first so harmonic and noise components are blended
+                    // at a consistent ratio regardless of source-band amplitude.
+                    let mut src_e = 0.0f32;
+                    for j in 0..n {
+                        let src_bin = src_start + ((band.start_bin + j) % src_len);
+                        let sv = spec_m[src_bin];
+                        src_e += sv * sv;
+                    }
+                    let src_rms = (src_e / n.max(1) as f32).sqrt();
+                    let src_norm = if src_rms > 1e-8 { (target_rms / src_rms) * 0.70 } else { 0.0 };
+                    let noise_scale = target_rms * 0.30 * SQRT_3;
+
                     let mut raw_e = 0.0f32;
                     for j in 0..n {
                         let src_bin = src_start + ((band.start_bin + j) % src_len);
-                        let v = spec_m[src_bin] * 0.75 + xorshift32(&mut rng_state) * 0.25 * target_rms;
+                        let v = spec_m[src_bin] * src_norm + xorshift32(&mut rng_state) * noise_scale;
                         spec_m[band.start_bin + j] = v;
                         raw_e += v * v;
                     }
@@ -1070,9 +1244,7 @@ pub fn decode_calf(data: &[u8]) -> Result<WavData, String> {
                 }
                 for b in is_start_band..nb {
                     let band = &psycho.bands[b];
-                    let angle = (pan_angles[b - is_start_band] as f32 / 31.0) * std::f32::consts::FRAC_PI_2;
-                    let gl = angle.cos() * sqrt2;
-                    let gr = angle.sin() * sqrt2;
+                    let (gl, gr) = pan_lut[pan_angles[b - is_start_band] as usize];
                     for k in band.start_bin..band.end_bin {
                         spec_l[k] = spec_m[k] * gl;
                         spec_r[k] = spec_m[k] * gr;

@@ -11,7 +11,8 @@ pub struct BarkBand {
 
 pub struct PsychoModel {
     pub bands: Vec<BarkBand>,
-    pub spreading: Vec<Vec<f32>>, // [masker][maskee] linear attenuation
+    /// Flattened [maskee * nb + masker] linear attenuation for contiguous dot-product vectorization.
+    spreading_t: Vec<f32>,
 }
 
 /// Terhardt Absolute Threshold of Hearing in dB SPL (relative to 0 dBFS = 96 dB SPL).
@@ -20,6 +21,12 @@ fn ath_db_spl(freq_hz: f32) -> f32 {
     3.64 * f_khz.powf(-0.8)
         - 6.5 * (-0.6 * (f_khz - 3.3).powi(2)).exp()
         + 1e-3 * f_khz.powi(4)
+}
+
+/// Zwicker critical-band rate (Hz -> Bark).
+fn hz_to_bark(freq_hz: f32) -> f32 {
+    let f = freq_hz.max(0.0);
+    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0).powi(2)).atan()
 }
 
 impl PsychoModel {
@@ -47,7 +54,6 @@ impl PsychoModel {
             }
             let center_hz = ((prev_bin + end_bin) as f32 * 0.5) * hz_per_bin;
             // Convert ATH dB SPL (with 96 dB SPL = full-scale sine) into MDCT bin power scale.
-            // A full-scale sine wave has MDCT bin magnitude ~ M/2 (512), power ~ 2.6e5.
             // Reference 0 dBFS power in MDCT domain ~ (num_bins as f32 * 0.5)^2.
             let ath_spl = ath_db_spl(center_hz).clamp(-5.0, 75.0);
             let ath_rel_db = ath_spl - 96.0; // negative dB relative to full scale
@@ -68,58 +74,79 @@ impl PsychoModel {
             last.end_bin = num_bins;
         }
 
-        // Asymmetric Bark spreading function:
-        // Downward masking: -25 dB/Bark, Upward masking: -10 dB/Bark
+        // Asymmetric Bark spreading function using true Bark distance (accurate for both long and short blocks):
+        // Downward masking: -25 dB/Bark, Upward masking: -10.5 dB/Bark.
+        // Stored transposed [maskee * nb + masker] for contiguous SIMD-friendly dot products.
         let nb = bands.len();
-        let mut spreading = vec![vec![0.0f32; nb]; nb];
-        for i in 0..nb {
-            for j in 0..nb {
-                let dz = j as f32 - i as f32;
+        let bark_centers: Vec<f32> = bands.iter().map(|b| hz_to_bark(b.center_hz)).collect();
+        let mut spreading_t = vec![0.0f32; nb * nb];
+        for j in 0..nb {
+            let row = &mut spreading_t[j * nb..(j + 1) * nb];
+            for i in 0..nb {
+                let dz = bark_centers[j] - bark_centers[i];
                 let db = if dz >= 0.0 {
                     -10.5 * dz // upward masking (stronger)
                 } else {
                     25.0 * dz // downward masking (steeper drop)
                 };
-                spreading[i][j] = 10.0f32.powf(db / 10.0);
+                row[i] = 10.0f32.powf(db / 10.0);
             }
         }
 
-        Self { bands, spreading }
+        Self { bands, spreading_t }
     }
 
-    /// Compute per-band masking threshold (total band noise power allowed) and tonality [0..1].
-    /// `transient`: spectrum is an interleaved set of short blocks; its spectral flatness
-    /// reflects temporal modulation rather than tonality, so treat every band as noise-like.
-    pub fn compute_masking(&self, spec: &[f32], transient: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    /// Compute per-band energy, masking threshold, and tonality into caller-provided buffers
+    /// (zero allocations per frame).
+    pub fn compute_masking_into(
+        &self,
+        spec: &[f32],
+        transient: bool,
+        energies: &mut [f32],
+        mask_thresh: &mut [f32],
+        tonality: &mut [f32],
+    ) {
         let nb = self.bands.len();
-        let mut energies = vec![0.0f32; nb];
-        let mut tonality = vec![0.0f32; nb];
+        debug_assert_eq!(energies.len(), nb);
+        debug_assert_eq!(mask_thresh.len(), nb);
+        debug_assert_eq!(tonality.len(), nb);
 
-        for (b_idx, band) in self.bands.iter().enumerate() {
-            let n = (band.end_bin - band.start_bin).max(1) as f32;
-            let mut sum_e = 0.0f32;
-            let mut sum_log = 0.0f32;
-            for k in band.start_bin..band.end_bin {
-                let p = spec[k] * spec[k];
-                sum_e += p;
-                sum_log += (p + 1e-12).ln();
+        if transient {
+            for (b_idx, band) in self.bands.iter().enumerate() {
+                let mut sum_e = 0.0f32;
+                for &v in &spec[band.start_bin..band.end_bin] {
+                    sum_e += v * v;
+                }
+                energies[b_idx] = sum_e;
+                tonality[b_idx] = 0.0;
             }
-            energies[b_idx] = sum_e;
-            let arith = (sum_e / n).max(1e-12);
-            let geom = (sum_log / n).exp();
-            let sfm = (geom / arith).clamp(0.0, 1.0);
-            // Tonality: 1.0 = pure tone, 0.0 = flat white noise
-            let sfm_db = 10.0 * (sfm + 1e-9).log10();
-            tonality[b_idx] = if transient { 0.0 } else { (sfm_db / -30.0).clamp(0.0, 1.0) };
+        } else {
+            for (b_idx, band) in self.bands.iter().enumerate() {
+                let n = (band.end_bin - band.start_bin).max(1) as f32;
+                let mut sum_e = 0.0f32;
+                let mut sum_log = 0.0f32;
+                for &v in &spec[band.start_bin..band.end_bin] {
+                    let p = v * v;
+                    sum_e += p;
+                    sum_log += (p + 1e-12).ln();
+                }
+                energies[b_idx] = sum_e;
+                let arith = (sum_e / n).max(1e-12);
+                let geom = (sum_log / n).exp();
+                let sfm = (geom / arith).clamp(0.0, 1.0);
+                // Tonality: 1.0 = pure tone, 0.0 = flat white noise
+                let sfm_db = 10.0 * (sfm + 1e-9).log10();
+                tonality[b_idx] = (sfm_db / -30.0).clamp(0.0, 1.0);
+            }
         }
 
-        let mut mask_thresh = vec![0.0f32; nb];
         for j in 0..nb {
+            let row = &self.spreading_t[j * nb..(j + 1) * nb];
             let mut spread_e = 0.0f32;
             for i in 0..nb {
-                spread_e += energies[i] * self.spreading[i][j];
+                spread_e += energies[i] * row[i];
             }
-            // Tone-masking-noise needs ~18 dB SNR; noise-masking-tone needs ~6 dB SNR
+            // Tone-masking-noise needs ~18 dB SNR; noise-masking-tone needs ~7.5 dB SNR
             let t = tonality[j];
             let offset_db = 18.0 * t + 7.5 * (1.0 - t);
             let masked = spread_e * 10.0f32.powf(-offset_db / 10.0);
@@ -127,7 +154,15 @@ impl PsychoModel {
             let ath_band = self.bands[j].ath_power * n_bins;
             mask_thresh[j] = masked.max(ath_band);
         }
+    }
 
+    /// Compute per-band masking threshold (total band noise power allowed) and tonality [0..1].
+    pub fn compute_masking(&self, spec: &[f32], transient: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let nb = self.bands.len();
+        let mut energies = vec![0.0f32; nb];
+        let mut mask_thresh = vec![0.0f32; nb];
+        let mut tonality = vec![0.0f32; nb];
+        self.compute_masking_into(spec, transient, &mut energies, &mut mask_thresh, &mut tonality);
         (energies, mask_thresh, tonality)
     }
 }

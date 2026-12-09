@@ -56,6 +56,25 @@ typedef _FreeStrDart = void Function(Pointer<Int8> ptr);
 typedef _InfoJsonNative = Pointer<Int8> Function(Pointer<Int8> path);
 typedef _InfoJsonDart = Pointer<Int8> Function(Pointer<Int8> path);
 
+typedef _EncodeWavNative = Pointer<Int8> Function(
+  Pointer<Int8> wavPath,
+  Pointer<Int8> outPath,
+  Pointer<Int8> profile,
+  Pointer<Int8> title,
+  Pointer<Int8> artist,
+  Pointer<Int8> album,
+  Uint16 year,
+);
+typedef _EncodeWavDart = Pointer<Int8> Function(
+  Pointer<Int8> wavPath,
+  Pointer<Int8> outPath,
+  Pointer<Int8> profile,
+  Pointer<Int8> title,
+  Pointer<Int8> artist,
+  Pointer<Int8> album,
+  int year,
+);
+
 typedef _PlayerNewNative = Pointer<Void> Function();
 typedef _PlayerNewDart = Pointer<Void> Function();
 
@@ -124,7 +143,11 @@ class CalfCore {
     _player = _playerNew();
   }
 
-  static CalfCore open() {
+  static DynamicLibrary _openLibrary() {
+    if (Platform.isAndroid) {
+      return DynamicLibrary.open('libcalf_core.so');
+    }
+
     final envPath = Platform.environment['CALF_CORE_LIB'];
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final libName = Platform.isMacOS
@@ -150,12 +173,76 @@ class CalfCore {
     for (final path in candidates) {
       if (path != libName && !File(path).existsSync()) continue;
       try {
-        return CalfCore._(DynamicLibrary.open(path));
+        return DynamicLibrary.open(path);
       } catch (e) {
         lastErr = e;
       }
     }
     throw StateError('Could not load $libName (build player/calf_core first). Last error: $lastErr');
+  }
+
+  static CalfCore open() => CalfCore._(_openLibrary());
+
+  /// Stateless WAV -> .calf encoder safe to run inside Isolate.run().
+  static Map<String, dynamic> encodeWavFile({
+    required String wavPath,
+    required String outPath,
+    required String profile,
+    String title = '',
+    String artist = '',
+    String album = '',
+    int year = 0,
+  }) {
+    final lib = _openLibrary();
+    final alloc = lib.lookupFunction<_AllocNative, _AllocDart>('calf_alloc');
+    final dealloc = lib.lookupFunction<_DeallocNative, _DeallocDart>('calf_dealloc');
+    final freeStr = lib.lookupFunction<_FreeStrNative, _FreeStrDart>('calf_free_string');
+    final encodeFn = lib.lookupFunction<_EncodeWavNative, _EncodeWavDart>('calf_encode_wav_file');
+
+    final allocated = <(Pointer<Uint8>, int)>[];
+    Pointer<Int8> toC(String s) {
+      final bytes = utf8.encode(s);
+      final size = bytes.length + 1;
+      final ptr = alloc(size);
+      final view = ptr.asTypedList(size);
+      view.setAll(0, bytes);
+      view[bytes.length] = 0;
+      allocated.add((ptr, size));
+      return ptr.cast<Int8>();
+    }
+
+    try {
+      final resPtr = encodeFn(
+        toC(wavPath),
+        toC(outPath),
+        toC(profile),
+        toC(title),
+        toC(artist),
+        toC(album),
+        year.clamp(0, 65535),
+      );
+      if (resPtr == nullptr) {
+        return {'ok': false, 'error': 'Encoder returned null'};
+      }
+      try {
+        final bytes = <int>[];
+        var i = 0;
+        while (true) {
+          final b = resPtr[i];
+          if (b == 0) break;
+          bytes.add(b & 0xFF);
+          i++;
+        }
+        final jsonStr = utf8.decode(bytes, allowMalformed: true);
+        return jsonDecode(jsonStr) as Map<String, dynamic>;
+      } finally {
+        freeStr(resPtr);
+      }
+    } finally {
+      for (final (ptr, size) in allocated) {
+        dealloc(ptr, size);
+      }
+    }
   }
 
   T _withCString<T>(String s, T Function(Pointer<Int8>) fn) {

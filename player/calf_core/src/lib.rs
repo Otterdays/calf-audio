@@ -1,4 +1,5 @@
-use calf_codec::calf::{decode_calf, read_calf_info, read_calf_info_from_file};
+use calf_codec::calf::{decode_calf, encode_calf, read_calf_info, read_calf_info_from_file, set_meta, Profile};
+use calf_codec::wav::read_wav;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::ffi::{CStr, CString};
@@ -7,6 +8,34 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+
+#[cfg(target_os = "android")]
+mod android_init {
+    use jni::objects::JObject;
+    use jni::JNIEnv;
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_calfaudio_calf_1player_MainActivity_nativeInitAndroidContext(
+        env: JNIEnv,
+        _class: JObject,
+        context: JObject,
+    ) {
+        INIT.call_once(|| {
+            if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(context)) {
+                let vm_ptr = vm.get_java_vm_pointer() as *mut std::ffi::c_void;
+                let ctx_ptr = global_ctx.as_raw() as *mut std::ffi::c_void;
+                // Keep the global reference alive for the lifetime of the process.
+                std::mem::forget(global_ctx);
+                unsafe {
+                    ndk_context::initialize_android_context(vm_ptr, ctx_ptr);
+                }
+            }
+        });
+    }
+}
 
 pub const STATE_STOPPED: u8 = 0;
 pub const STATE_PLAYING: u8 = 1;
@@ -343,6 +372,83 @@ pub extern "C" fn calf_info_json(path: *const c_char) -> *mut c_char {
         info.channels,
         json_escape(info.profile.name()),
         info.file_bytes,
+    );
+    CString::new(json).map(|c| c.into_raw()).unwrap_or(ptr::null_mut())
+}
+
+// --- On-device WAV -> .calf encoder FFI ---
+
+fn cstr_or_empty<'a>(ptr: *const c_char) -> &'a str {
+    if ptr.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn calf_encode_wav_file(
+    wav_path: *const c_char,
+    out_path: *const c_char,
+    profile: *const c_char,
+    title: *const c_char,
+    artist: *const c_char,
+    album: *const c_char,
+    year: u16,
+) -> *mut c_char {
+    let err_json = |msg: &str| {
+        let s = format!("{{\"ok\":false,\"error\":{}}}", json_escape(msg));
+        CString::new(s).map(|c| c.into_raw()).unwrap_or(ptr::null_mut())
+    };
+
+    let wav_p = cstr_or_empty(wav_path);
+    let out_p = cstr_or_empty(out_path);
+    if wav_p.is_empty() || out_p.is_empty() {
+        return err_json("Missing wav_path or out_path");
+    }
+
+    let prof = match Profile::from_str(cstr_or_empty(profile)) {
+        Ok(p) => p,
+        Err(_) => Profile::Balanced,
+    };
+    let title_s = cstr_or_empty(title);
+    let artist_s = cstr_or_empty(artist);
+    let album_s = cstr_or_empty(album);
+
+    let wav = match read_wav(wav_p) {
+        Ok(w) => w,
+        Err(e) => return err_json(&e),
+    };
+    let frames = wav.samples.first().map(|v| v.len()).unwrap_or(0);
+    let dur_secs = frames as f64 / wav.sample_rate.max(1) as f64;
+
+    let raw = match encode_calf(&wav, prof, title_s) {
+        Ok(b) => b,
+        Err(e) => return err_json(&e),
+    };
+    let final_bytes = if !artist_s.is_empty() || !album_s.is_empty() || year > 0 {
+        match set_meta(&raw, title_s, artist_s, album_s, "", year, 0) {
+            Ok(b) => b,
+            Err(e) => return err_json(&e),
+        }
+    } else {
+        raw
+    };
+
+    if let Err(e) = std::fs::write(out_p, &final_bytes) {
+        return err_json(&format!("Failed writing .calf file: {e}"));
+    }
+
+    let kbps = if dur_secs > 0.0 {
+        (final_bytes.len() as f64 * 8.0) / (dur_secs * 1000.0)
+    } else {
+        0.0
+    };
+    let json = format!(
+        "{{\"ok\":true,\"bytes\":{},\"duration_secs\":{:.3},\"bitrate_kbps\":{:.2}}}",
+        final_bytes.len(),
+        dur_secs,
+        kbps
     );
     CString::new(json).map(|c| c.into_raw()).unwrap_or(ptr::null_mut())
 }
@@ -693,5 +799,50 @@ mod tests {
         calf_player_free(player);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_ffi_encode_wav_file() {
+        use calf_codec::wav::write_wav;
+        let sr = 44100u32;
+        let n = (sr / 2) as usize;
+        let l: Vec<f32> = (0..n).map(|i| 0.2 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin()).collect();
+        let r = l.clone();
+        let wav = WavData { sample_rate: sr, channels: 2, samples: vec![l, r] };
+        let wav_path = std::env::temp_dir().join("calf_core_enc_test.wav");
+        let out_path = std::env::temp_dir().join("calf_core_enc_test.calf");
+        write_wav(&wav_path, &wav).expect("write wav");
+
+        let c_wav = CString::new(wav_path.to_str().unwrap()).unwrap();
+        let c_out = CString::new(out_path.to_str().unwrap()).unwrap();
+        let c_prof = CString::new("balanced").unwrap();
+        let c_title = CString::new("On Device Song").unwrap();
+        let c_artist = CString::new("CALF Channel").unwrap();
+        let c_album = CString::new("YouTube").unwrap();
+
+        let res_ptr = calf_encode_wav_file(
+            c_wav.as_ptr(),
+            c_out.as_ptr(),
+            c_prof.as_ptr(),
+            c_title.as_ptr(),
+            c_artist.as_ptr(),
+            c_album.as_ptr(),
+            2026,
+        );
+        assert!(!res_ptr.is_null());
+        let res_str = unsafe { CStr::from_ptr(res_ptr) }.to_str().unwrap().to_string();
+        calf_free_string(res_ptr);
+        assert!(res_str.contains("\"ok\":true"), "res: {res_str}");
+
+        let info_ptr = calf_info_json(c_out.as_ptr());
+        assert!(!info_ptr.is_null());
+        let info_str = unsafe { CStr::from_ptr(info_ptr) }.to_str().unwrap().to_string();
+        calf_free_string(info_ptr);
+        assert!(info_str.contains("\"title\":\"On Device Song\""), "info: {info_str}");
+        assert!(info_str.contains("\"artist\":\"CALF Channel\""), "info: {info_str}");
+        assert!(info_str.contains("\"year\":2026"), "info: {info_str}");
+
+        let _ = std::fs::remove_file(&wav_path);
+        let _ = std::fs::remove_file(&out_path);
     }
 }

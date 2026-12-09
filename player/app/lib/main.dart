@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import 'calf_ffi.dart';
 
 void main() {
@@ -37,6 +40,8 @@ class PlayerHome extends StatefulWidget {
 }
 
 class _PlayerHomeState extends State<PlayerHome> {
+  static const MethodChannel _androidStorage = MethodChannel('com.calfaudio.calf_player/storage');
+
   CalfCore? _core;
   String? _initError;
 
@@ -60,6 +65,9 @@ class _PlayerHomeState extends State<PlayerHome> {
   bool _isDraggingSeek = false;
   double _dragSeekValue = 0.0;
   bool _pickingFolder = false;
+  bool _saveToPublic = false;
+  String _publicFolderLabel = 'Downloads/CALF';
+  String? _customFolderLabel;
   String _status = 'Ready';
 
   Timer? _pollTimer;
@@ -73,12 +81,83 @@ class _PlayerHomeState extends State<PlayerHome> {
   void _initCore() {
     try {
       _core = CalfCore.open();
-      _folderCtrl.text = _defaultLibraryDir();
-      _scanLibrary();
+      if (Platform.isAndroid) {
+        _initAndroidStorage();
+      } else {
+        _folderCtrl.text = _defaultLibraryDir();
+        _scanLibrary();
+      }
       _pollTimer = Timer.periodic(const Duration(milliseconds: 200), (_) => _pollPlayback());
     } catch (e) {
       _initError = e.toString();
       _status = 'Failed to load native core: $e';
+    }
+  }
+
+  Future<void> _initAndroidStorage() async {
+    _androidStorage.setMethodCallHandler((call) async {
+      if (call.method == 'onFileImported' && call.arguments is String) {
+        final path = call.arguments as String;
+        _scanLibrary();
+        final match = _library.where((t) => t.path == path).toList();
+        if (match.isNotEmpty) {
+          _playTrack(match.first);
+        }
+      }
+    });
+
+    try {
+      final dir = await _androidStorage.invokeMethod<String>('getLibraryDir');
+      final settings = await _androidStorage.invokeMapMethod<String, dynamic>('getSaveLocationSettings');
+      if (!mounted) return;
+      _folderCtrl.text = (dir != null && dir.isNotEmpty) ? dir : Directory.systemTemp.path;
+      if (settings != null) {
+        setState(() {
+          _saveToPublic = settings['saveToPublic'] == true;
+          _publicFolderLabel = (settings['publicLabel'] as String?) ?? 'Downloads/CALF';
+          _customFolderLabel = settings['customFolderLabel'] as String?;
+        });
+      }
+      _scanLibrary();
+
+      final initialFile = await _androidStorage.invokeMethod<String>('getInitialFile');
+      if (mounted && initialFile != null && initialFile.isNotEmpty) {
+        final match = _library.where((t) => t.path == initialFile).toList();
+        if (match.isNotEmpty) {
+          _playTrack(match.first);
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _status = 'Android storage init failed: $e');
+      }
+    }
+  }
+
+  Future<void> _importAndroidFiles() async {
+    if (_pickingFolder) return;
+    setState(() => _pickingFolder = true);
+    try {
+      final imported = await _androidStorage.invokeListMethod<String>('importCalfFiles') ?? const [];
+      if (!mounted) return;
+      if (imported.isEmpty) {
+        setState(() => _status = 'No .calf files imported');
+        return;
+      }
+      _scanLibrary();
+      setState(() {
+        _status = 'Imported ${imported.length} .calf file${imported.length == 1 ? '' : 's'}';
+      });
+      if (_state != PlayerState.playing) {
+        final match = _library.where((t) => t.path == imported.first).toList();
+        if (match.isNotEmpty) {
+          _playTrack(match.first);
+        }
+      }
+    } catch (e) {
+      if (mounted) setState(() => _status = 'Import error: $e');
+    } finally {
+      if (mounted) setState(() => _pickingFolder = false);
     }
   }
 
@@ -376,11 +455,290 @@ class _PlayerHomeState extends State<PlayerHome> {
     return null;
   }
 
+  String get _activeAndroidSaveLabel {
+    if (_customFolderLabel != null && _customFolderLabel!.isNotEmpty) {
+      return _customFolderLabel!;
+    }
+    return _saveToPublic ? _publicFolderLabel : 'App Library (Private)';
+  }
+
+  Future<void> _showSettingsDialog() async {
+    if (!Platform.isAndroid) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Save Location Settings'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Converted .calf files are saved to your current library folder:'),
+              const SizedBox(height: 8),
+              SelectableText(_folderCtrl.text.trim()),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _pickFolder();
+              },
+              child: const Text('Change Folder'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            return AlertDialog(
+              title: const Text('Save Location Settings'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('Save to $_publicFolderLabel'),
+                      subtitle: const Text(
+                        'Also save converted .calf files to your public Downloads folder so other apps can access them.',
+                      ),
+                      value: _saveToPublic,
+                      onChanged: (val) async {
+                        await _androidStorage.invokeMethod('setSaveToPublic', {'enabled': val});
+                        if (mounted) setState(() => _saveToPublic = val);
+                        setModalState(() {});
+                      },
+                    ),
+                    const Divider(),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.folder_special),
+                      title: const Text('Custom Save Folder'),
+                      subtitle: Text(
+                        _customFolderLabel ?? 'Not set (uses toggle above)',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Row(
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            try {
+                              final res = await _androidStorage.invokeMapMethod<String, dynamic>('pickCustomSaveFolder');
+                              if (res != null && mounted) {
+                                setState(() {
+                                  _customFolderLabel = res['customFolderLabel'] as String?;
+                                });
+                                setModalState(() {});
+                              }
+                            } catch (e) {
+                              if (mounted) setState(() => _status = 'Folder picker error: $e');
+                            }
+                          },
+                          icon: const Icon(Icons.folder_open, size: 18),
+                          label: const Text('Choose Folder'),
+                        ),
+                        if (_customFolderLabel != null) ...[
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: () async {
+                              await _androidStorage.invokeMethod('clearCustomSaveFolder');
+                              if (mounted) setState(() => _customFolderLabel = null);
+                              setModalState(() {});
+                            },
+                            child: const Text('Clear'),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Active export target: $_activeAndroidSaveLabel',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'App library: ${_folderCtrl.text}',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('Done'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  String _sanitizeFilename(String raw) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty) return 'track_${DateTime.now().millisecondsSinceEpoch}';
+    return cleaned.length > 96 ? cleaned.substring(0, 96).trim() : cleaned;
+  }
+
+  Future<void> _convertYoutubeAndroid(String url) async {
+    final yt = YoutubeExplode();
+    File? tmpMedia;
+    File? tmpWav;
+    try {
+      setState(() {
+        _converting = true;
+        _status = 'Fetching YouTube video info…';
+      });
+
+      final video = await yt.videos.get(url);
+      final manifest = await yt.videos.streamsClient.getManifest(video.id);
+      final audioStreams = manifest.audioOnly.toList();
+      if (audioStreams.isEmpty) {
+        if (mounted) setState(() => _status = 'Convert error: No audio stream available for this video.');
+        return;
+      }
+
+      // Prefer MP4/M4A (AAC) for fast hardware MediaCodec decoding on Android, else highest bitrate audio.
+      final mp4Streams = audioStreams.where((s) => s.container.name.toLowerCase() == 'mp4').toList()
+        ..sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+      audioStreams.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+      final chosen = mp4Streams.isNotEmpty ? mp4Streams.first : audioStreams.first;
+
+      final cacheDir = await _androidStorage.invokeMethod<String>('getCacheDir') ?? Directory.systemTemp.path;
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      final ext = chosen.container.name.toLowerCase();
+      tmpMedia = File('$cacheDir/yt_$stamp.$ext');
+      tmpWav = File('$cacheDir/yt_$stamp.wav');
+
+      final totalBytes = chosen.size.totalBytes;
+      var downloaded = 0;
+      var lastPct = -1;
+      if (mounted) setState(() => _status = 'Downloading "${video.title}"…');
+
+      final sink = tmpMedia.openWrite();
+      try {
+        await for (final chunk in yt.videos.streamsClient.get(chosen)) {
+          sink.add(chunk);
+          downloaded += chunk.length;
+          if (totalBytes > 0) {
+            final pct = ((downloaded * 100) ~/ totalBytes).clamp(0, 100);
+            if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+              lastPct = pct;
+              if (mounted) setState(() => _status = 'Downloading audio… $pct%');
+            }
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+
+      if (mounted) setState(() => _status = 'Decoding audio on device…');
+      await _androidStorage.invokeMethod<Map<dynamic, dynamic>>('decodeAudioToWav', {
+        'inputPath': tmpMedia.path,
+        'outputWavPath': tmpWav.path,
+      });
+
+      final libDir = _folderCtrl.text.trim();
+      final baseName = _sanitizeFilename(video.title);
+      final filename = '$baseName.calf';
+      final outPath = '$libDir/$filename';
+      final profile = _ytProfile;
+      final title = video.title;
+      final artist = video.author;
+      final year = video.uploadDate?.year ?? 0;
+
+      if (mounted) setState(() => _status = 'Encoding .calf ($profile)…');
+      final encWavPath = tmpWav.path;
+      final encRes = await Isolate.run(
+        () => CalfCore.encodeWavFile(
+          wavPath: encWavPath,
+          outPath: outPath,
+          profile: profile,
+          title: title,
+          artist: artist,
+          album: 'YouTube',
+          year: year,
+        ),
+      );
+
+      if (encRes['ok'] != true) {
+        final err = encRes['error']?.toString() ?? 'Unknown encode error';
+        if (mounted) setState(() => _status = 'Encode error: $err');
+        return;
+      }
+
+      String? exportedTo;
+      if (_saveToPublic || (_customFolderLabel != null && _customFolderLabel!.isNotEmpty)) {
+        if (mounted) setState(() => _status = 'Saving to $_activeAndroidSaveLabel…');
+        try {
+          exportedTo = await _androidStorage.invokeMethod<String>('exportToSavedLocation', {
+            'sourcePath': outPath,
+            'filename': filename,
+          });
+        } catch (e) {
+          exportedTo = null;
+          if (mounted) setState(() => _status = 'Saved to library (public export failed: $e)');
+        }
+      }
+
+      if (!mounted) return;
+      _ytUrlCtrl.clear();
+      _scanLibrary();
+
+      final match = _library.where((t) => t.path == outPath || t.filename == filename).toList();
+      if (match.isNotEmpty) {
+        _playTrack(match.first);
+      }
+
+      final kbps = (encRes['bitrate_kbps'] as num?)?.toDouble() ?? 0.0;
+      final savedPct = kbps > 0 ? ((1.0 - (kbps / 128.0)) * 100.0) : 0.0;
+      final whereNote = exportedTo != null ? ' · saved to $exportedTo' : '';
+      setState(() {
+        _status =
+            'Converted: $filename · ${kbps.toStringAsFixed(1)} kbps (${savedPct >= 0 ? '-' : '+'}${savedPct.abs().toStringAsFixed(1)}% vs 128k MP3)$whereNote';
+      });
+    } catch (e) {
+      if (mounted) setState(() => _status = 'Convert error: $e');
+    } finally {
+      yt.close();
+      try {
+        if (tmpMedia != null && tmpMedia.existsSync()) tmpMedia.deleteSync();
+      } catch (_) {}
+      try {
+        if (tmpWav != null && tmpWav.existsSync()) tmpWav.deleteSync();
+      } catch (_) {}
+      if (mounted) setState(() => _converting = false);
+    }
+  }
+
   Future<void> _convertYoutube() async {
     if (_converting) return;
     final url = _ytUrlCtrl.text.trim();
     if (url.isEmpty) {
       setState(() => _status = 'Paste a YouTube URL first.');
+      return;
+    }
+    if (Platform.isAndroid) {
+      await _convertYoutubeAndroid(url);
       return;
     }
     final root = _findProjectRoot();
@@ -609,7 +967,12 @@ class _PlayerHomeState extends State<PlayerHome> {
             icon: Icon(_sortAsc ? Icons.arrow_upward : Icons.arrow_downward),
             onPressed: () => setState(() => _sortAsc = !_sortAsc),
           ),
-          const SizedBox(width: 8),
+          IconButton(
+            tooltip: 'Save location settings',
+            icon: const Icon(Icons.settings),
+            onPressed: _showSettingsDialog,
+          ),
+          const SizedBox(width: 4),
         ],
       ),
       body: Column(
@@ -623,103 +986,205 @@ class _PlayerHomeState extends State<PlayerHome> {
             ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-            child: Row(
-              children: [
-                Expanded(
-                  flex: 3,
-                  child: TextField(
-                    controller: _folderCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Library Folder',
-                      isDense: true,
-                      border: OutlineInputBorder(),
-                    ),
-                    onSubmitted: (_) => _scanLibrary(),
+            child: Platform.isAndroid
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _searchCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Filter library',
+                            prefixIcon: Icon(Icons.search, size: 18),
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (_) => setState(() {}),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: _pickingFolder ? null : _importAndroidFiles,
+                        icon: const Icon(Icons.add, size: 18),
+                        label: const Text('Import'),
+                      ),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        tooltip: 'Rescan library',
+                        onPressed: _scanLibrary,
+                        icon: const Icon(Icons.refresh),
+                      ),
+                    ],
+                  )
+                : Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: TextField(
+                          controller: _folderCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Library Folder',
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onSubmitted: (_) => _scanLibrary(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: _pickingFolder ? null : _pickFolder,
+                        icon: const Icon(Icons.folder_open, size: 18),
+                        label: const Text('Browse'),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: _scanLibrary,
+                        icon: const Icon(Icons.refresh, size: 18),
+                        label: const Text('Scan'),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: _searchCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Filter library',
+                            prefixIcon: Icon(Icons.search, size: 18),
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (_) => setState(() {}),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: _pickingFolder ? null : _pickFolder,
-                  icon: const Icon(Icons.folder_open, size: 18),
-                  label: const Text('Browse'),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: _scanLibrary,
-                  icon: const Icon(Icons.refresh, size: 18),
-                  label: const Text('Scan'),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  flex: 2,
-                  child: TextField(
-                    controller: _searchCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Filter library',
-                      prefixIcon: Icon(Icons.search, size: 18),
-                      isDense: true,
-                      border: OutlineInputBorder(),
-                    ),
-                    onChanged: (_) => setState(() {}),
-                  ),
-                ),
-              ],
-            ),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _ytUrlCtrl,
-                    enabled: !_converting,
-                    decoration: const InputDecoration(
-                      labelText: 'YouTube URL → .calf',
-                      hintText: 'https://www.youtube.com/watch?v=...',
-                      prefixIcon: Icon(Icons.download, size: 18),
-                      isDense: true,
-                      border: OutlineInputBorder(),
-                    ),
-                    onSubmitted: (_) => _convertYoutube(),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                DropdownButtonHideUnderline(
-                  child: DropdownButton<String>(
-                    value: _ytProfile,
-                    onChanged: _converting
-                        ? null
-                        : (v) {
-                            if (v != null) setState(() => _ytProfile = v);
-                          },
-                    items: const [
-                      DropdownMenuItem(value: 'ultra', child: Text('Ultra')),
-                      DropdownMenuItem(value: 'balanced', child: Text('Balanced')),
-                      DropdownMenuItem(value: 'studio', child: Text('Studio')),
+            child: Platform.isAndroid
+                ? Column(
+                    children: [
+                      TextField(
+                        controller: _ytUrlCtrl,
+                        enabled: !_converting,
+                        decoration: const InputDecoration(
+                          labelText: 'YouTube URL → .calf',
+                          hintText: 'https://youtu.be/...',
+                          prefixIcon: Icon(Icons.download, size: 18),
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                        onSubmitted: (_) => _convertYoutube(),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              value: _ytProfile,
+                              onChanged: _converting
+                                  ? null
+                                  : (v) {
+                                      if (v != null) setState(() => _ytProfile = v);
+                                    },
+                              items: const [
+                                DropdownMenuItem(value: 'ultra', child: Text('Ultra')),
+                                DropdownMenuItem(value: 'balanced', child: Text('Balanced')),
+                                DropdownMenuItem(value: 'studio', child: Text('Studio')),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: InkWell(
+                              onTap: _showSettingsDialog,
+                              borderRadius: BorderRadius.circular(8),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                child: Row(
+                                  children: [
+                                    const Icon(Icons.save_alt, size: 16),
+                                    const SizedBox(width: 4),
+                                    Expanded(
+                                      child: Text(
+                                        _activeAndroidSaveLabel,
+                                        style: Theme.of(context).textTheme.bodySmall,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton.icon(
+                            onPressed: _converting ? null : _convertYoutube,
+                            icon: _converting
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.music_note, size: 18),
+                            label: Text(_converting ? 'Working…' : 'Convert'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  )
+                : Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _ytUrlCtrl,
+                          enabled: !_converting,
+                          decoration: const InputDecoration(
+                            labelText: 'YouTube URL → .calf',
+                            hintText: 'https://www.youtube.com/watch?v=...',
+                            prefixIcon: Icon(Icons.download, size: 18),
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onSubmitted: (_) => _convertYoutube(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          value: _ytProfile,
+                          onChanged: _converting
+                              ? null
+                              : (v) {
+                                  if (v != null) setState(() => _ytProfile = v);
+                                },
+                          items: const [
+                            DropdownMenuItem(value: 'ultra', child: Text('Ultra')),
+                            DropdownMenuItem(value: 'balanced', child: Text('Balanced')),
+                            DropdownMenuItem(value: 'studio', child: Text('Studio')),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilterChip(
+                        label: const Text('+ MP3'),
+                        selected: _alsoMp3,
+                        onSelected: _converting ? null : (v) => setState(() => _alsoMp3 = v),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: _converting ? null : _convertYoutube,
+                        icon: _converting
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.music_note, size: 18),
+                        label: Text(_converting ? 'Converting…' : 'Convert'),
+                      ),
                     ],
                   ),
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: const Text('+ MP3'),
-                  selected: _alsoMp3,
-                  onSelected: _converting ? null : (v) => setState(() => _alsoMp3 = v),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: _converting ? null : _convertYoutube,
-                  icon: _converting
-                      ? const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.music_note, size: 18),
-                  label: Text(_converting ? 'Converting…' : 'Convert'),
-                ),
-              ],
-            ),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
@@ -739,7 +1204,17 @@ class _PlayerHomeState extends State<PlayerHome> {
           const Divider(height: 12),
           Expanded(
             child: tracks.isEmpty
-                ? const Center(child: Text('No .calf files found. Scan a folder containing .calf audio.'))
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        Platform.isAndroid
+                            ? 'No .calf files yet. Tap Import to add .calf tracks from your device.'
+                            : 'No .calf files found. Scan a folder containing .calf audio.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  )
                 : ListView.builder(
                     itemCount: tracks.length,
                     itemBuilder: (context, index) {
@@ -816,11 +1291,10 @@ class _PlayerHomeState extends State<PlayerHome> {
                     });
                   },
                 ),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const SizedBox(width: 140),
-                    Row(
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final compact = constraints.maxWidth < 460;
+                    final controls = Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         IconButton(
@@ -844,9 +1318,9 @@ class _PlayerHomeState extends State<PlayerHome> {
                           icon: const Icon(Icons.skip_next),
                         ),
                       ],
-                    ),
-                    SizedBox(
-                      width: 140,
+                    );
+                    final volumeSlider = SizedBox(
+                      width: compact ? 110 : 140,
                       child: Row(
                         children: [
                           const Icon(Icons.volume_up, size: 18),
@@ -863,8 +1337,16 @@ class _PlayerHomeState extends State<PlayerHome> {
                           ),
                         ],
                       ),
-                    ),
-                  ],
+                    );
+                    return Row(
+                      mainAxisAlignment: compact ? MainAxisAlignment.spaceBetween : MainAxisAlignment.spaceBetween,
+                      children: [
+                        if (!compact) const SizedBox(width: 140),
+                        controls,
+                        volumeSlider,
+                      ],
+                    );
+                  },
                 ),
               ],
             ),

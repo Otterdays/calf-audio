@@ -19,11 +19,12 @@
 - Seek by frame/sample with buffer reset.
 - Gapless queue pre-buffering.
 
-## Phase 4 — Mobile
-- Android and iOS builds.
-- File picker / folder access permissions.
-- Background playback and lock-screen controls.
-- Native packaging of Rust core.
+## Phase 4 — Mobile (in progress)
+- [x] Android build and native packaging of Rust core (`arm64-v8a`, `armeabi-v7a`, `x86_64` via `player/build_android.sh`)
+- [x] Android `.calf` file import picker (Storage Access Framework) and open-with intent
+- [x] On-device Android YouTube → `.calf` conversion (`MediaCodec` + Rust `calf_core`) and save location settings toggle
+- [ ] iOS build and native packaging
+- [ ] Background playback and lock-screen media controls
 
 ## Phase 5 — Player Polish
 - Playlists, shuffle, repeat.

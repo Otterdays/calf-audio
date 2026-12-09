@@ -12,8 +12,8 @@ pub struct RansModel {
 }
 
 impl RansModel {
-    /// Build a normalized 12-bit rANS probability model from symbol counts.
-    pub fn from_symbols(symbols: &[u8]) -> Self {
+    /// Compute normalized 12-bit rANS frequencies from symbol counts without building decoder LUT.
+    fn freqs_from_symbols(symbols: &[u8]) -> [u16; 256] {
         let mut counts = [0u64; 256];
         for &s in symbols {
             counts[s as usize] += 1;
@@ -23,18 +23,28 @@ impl RansModel {
 
         if total == 0 {
             freqs[0] = PROB_SCALE as u16;
-        } else {
-            let mut active: Vec<usize> = (0..256).filter(|&i| counts[i] > 0).collect();
-            let mut sum = 0u32;
-            for &i in &active {
+            return freqs;
+        }
+
+        let mut active = [0usize; 256];
+        let mut n_active = 0usize;
+        let mut sum = 0u32;
+        for i in 0..256 {
+            if counts[i] > 0 {
+                active[n_active] = i;
+                n_active += 1;
                 let f = ((counts[i] * PROB_SCALE as u64 + total / 2) / total).max(1) as u16;
                 freqs[i] = f;
                 sum += f as u32;
             }
-            // Adjust frequencies so sum == PROB_SCALE exactly
-            active.sort_by(|&a, &b| counts[b].cmp(&counts[a]));
+        }
+
+        // Adjust frequencies so sum == PROB_SCALE exactly
+        let active_slice = &mut active[..n_active];
+        if sum != PROB_SCALE {
+            active_slice.sort_unstable_by(|&a, &b| counts[b].cmp(&counts[a]));
             while sum > PROB_SCALE {
-                for &i in &active {
+                for &i in active_slice.iter() {
                     if sum == PROB_SCALE {
                         break;
                     }
@@ -45,7 +55,7 @@ impl RansModel {
                 }
             }
             while sum < PROB_SCALE {
-                for &i in &active {
+                for &i in active_slice.iter() {
                     if sum == PROB_SCALE {
                         break;
                     }
@@ -55,7 +65,12 @@ impl RansModel {
             }
         }
 
-        Self::from_freqs(freqs)
+        freqs
+    }
+
+    /// Build a normalized 12-bit rANS probability model from symbol counts.
+    pub fn from_symbols(symbols: &[u8]) -> Self {
+        Self::from_freqs(Self::freqs_from_symbols(symbols))
     }
 
     pub fn from_freqs(freqs: [u16; 256]) -> Self {
@@ -65,10 +80,10 @@ impl RansModel {
         for s in 0..256 {
             starts[s] = cum;
             let f = freqs[s];
-            for k in 0..f {
-                slot_to_sym[(cum + k) as usize] = s as u8;
+            if f > 0 {
+                slot_to_sym[cum as usize..(cum + f) as usize].fill(s as u8);
+                cum += f;
             }
-            cum += f;
         }
         debug_assert_eq!(cum as u32, PROB_SCALE);
         Self { freqs, starts, slot_to_sym }
@@ -76,15 +91,18 @@ impl RansModel {
 
     /// Serialize compact frequency table: [count_nonzero: u8] + [(sym: u8, freq: u16)]*
     pub fn serialize(&self, out: &mut Vec<u8>) {
-        let active: Vec<(u8, u16)> = (0..256)
-            .filter(|&i| self.freqs[i] > 0)
-            .map(|i| (i as u8, self.freqs[i]))
-            .collect();
+        Self::serialize_freqs(&self.freqs, out);
+    }
+
+    fn serialize_freqs(freqs: &[u16; 256], out: &mut Vec<u8>) {
+        let count = freqs.iter().filter(|&&f| f > 0).count();
         // Store count - 1 so 256 fits in u8
-        out.push((active.len() - 1) as u8);
-        for (sym, freq) in active {
-            out.push(sym);
-            out.extend_from_slice(&freq.to_le_bytes());
+        out.push((count - 1) as u8);
+        for (i, &freq) in freqs.iter().enumerate() {
+            if freq > 0 {
+                out.push(i as u8);
+                out.extend_from_slice(&freq.to_le_bytes());
+            }
         }
     }
 
@@ -116,40 +134,70 @@ impl RansModel {
     }
 }
 
+/// Precomputed reciprocal-division constants for exact division by `freq` (1..=4096)
+/// for all `state < 2^31`: `q = ((state as u64 * rcp_mul) >> rcp_shift) as u32`.
+#[derive(Clone, Copy, Default)]
+struct EncSym {
+    freq: u32,
+    start: u32,
+    x_max: u32,
+    rcp_mul: u64,
+    rcp_shift: u32,
+}
+
 /// Encode a byte stream using rANS + compact model header.
 pub fn rans_encode(symbols: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
     if symbols.is_empty() {
-        return out;
+        return 0u32.to_le_bytes().to_vec();
     }
 
-    let model = RansModel::from_symbols(symbols);
-    model.serialize(&mut out);
+    let freqs = RansModel::freqs_from_symbols(symbols);
+    let mut enc_tab = [EncSym::default(); 256];
+    let mut cum = 0u32;
+    for s in 0..256 {
+        let f = freqs[s] as u32;
+        if f > 0 {
+            let k = 31 - f.leading_zeros();
+            let shift = 32 + k;
+            let rcp_mul = ((1u64 << shift) + (f as u64 - 1)) / (f as u64);
+            let x_max = ((RANS_L >> PROB_BITS) << 8) * f;
+            enc_tab[s] = EncSym {
+                freq: f,
+                start: cum,
+                x_max,
+                rcp_mul,
+                rcp_shift: shift,
+            };
+            cum += f;
+        }
+    }
 
     // Encode symbols in reverse order
     let mut state: u32 = RANS_L;
-    let mut bytes_rev = Vec::with_capacity(symbols.len());
+    let mut bytes_rev = Vec::with_capacity(symbols.len() / 2 + 16);
 
     for &s in symbols.iter().rev() {
-        let freq = model.freqs[s as usize] as u32;
-        let start = model.starts[s as usize] as u32;
-        let x_max = ((RANS_L as u64 >> PROB_BITS) << 8) * (freq as u64);
-        while (state as u64) >= x_max {
+        let e = enc_tab[s as usize];
+        while state >= e.x_max {
             bytes_rev.push((state & 0xFF) as u8);
             state >>= 8;
         }
-        state = ((state / freq) << PROB_BITS) + (state % freq) + start;
+        let q = ((state as u64 * e.rcp_mul) >> e.rcp_shift) as u32;
+        let rem = state - q * e.freq;
+        state = (q << PROB_BITS) + rem + e.start;
     }
+
+    let mut out = Vec::with_capacity(bytes_rev.len() + 256);
+    out.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+    RansModel::serialize_freqs(&freqs, &mut out);
 
     // Store payload length so decoder knows exact bounds
     let payload_len = (4 + bytes_rev.len()) as u32;
     out.extend_from_slice(&payload_len.to_le_bytes());
     // Emit final state big-endian, then reversed bytes (so forward read pops LIFO)
     out.extend_from_slice(&state.to_be_bytes());
-    for &b in bytes_rev.iter().rev() {
-        out.push(b);
-    }
+    bytes_rev.reverse();
+    out.extend_from_slice(&bytes_rev);
     out
 }
 
@@ -183,16 +231,21 @@ pub fn rans_decode(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
 
     let mut out = Vec::with_capacity(sym_len);
     let mask = PROB_SCALE - 1;
+    let slot_to_sym = &model.slot_to_sym;
+    let freqs = &model.freqs;
+    let starts = &model.starts;
+    let mut p = *pos;
+
     for _ in 0..sym_len {
         let slot = state & mask;
-        let sym = model.slot_to_sym[slot as usize];
+        let sym = slot_to_sym[slot as usize];
         out.push(sym);
-        let freq = model.freqs[sym as usize] as u32;
-        let start = model.starts[sym as usize] as u32;
+        let freq = freqs[sym as usize] as u32;
+        let start = starts[sym as usize] as u32;
         state = freq * (state >> PROB_BITS) + slot - start;
-        while state < RANS_L && *pos < end {
-            state = (state << 8) | (data[*pos] as u32);
-            *pos += 1;
+        while state < RANS_L && p < end {
+            state = (state << 8) | (data[p] as u32);
+            p += 1;
         }
     }
     *pos = end;
@@ -216,5 +269,19 @@ mod tests {
         let decoded = rans_decode(&encoded, &mut pos).unwrap();
         assert_eq!(data, decoded);
         assert_eq!(pos, encoded.len());
+    }
+
+    #[test]
+    fn test_rans_reciprocal_division_exact() {
+        for freq in [1u32, 2, 3, 5, 7, 15, 16, 17, 255, 256, 257, 1023, 1024, 2047, 4095, 4096] {
+            let k = 31 - freq.leading_zeros();
+            let shift = 32 + k;
+            let rcp_mul = ((1u64 << shift) + (freq as u64 - 1)) / (freq as u64);
+            let x_max = ((RANS_L >> PROB_BITS) << 8) * freq;
+            for state in [RANS_L, RANS_L + 1, x_max / 2, x_max - 2, x_max - 1] {
+                let q = ((state as u64 * rcp_mul) >> shift) as u32;
+                assert_eq!(q, state / freq, "Mismatch for freq={freq}, state={state}");
+            }
+        }
     }
 }
