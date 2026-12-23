@@ -2,6 +2,16 @@
   <img src="docs/icon.svg" alt="CALF Audio logo" width="84" />
   <h1>CALF Audio</h1>
   <p><strong>Convert YouTube audio into compact <code>.calf</code> files and play them on your computer.</strong></p>
+
+  <p>
+    <a href="#technical-details"><img src="https://img.shields.io/badge/Version-0.1.0-5C7CFF?style=for-the-badge&amp;labelColor=0E121B" alt="Version 0.1.0" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021_Edition-38E8B0?style=for-the-badge&amp;labelColor=0E121B&amp;logo=rust&amp;logoColor=white" alt="Rust 2021 Edition" /></a>
+    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.15%2B-5C7CFF?style=for-the-badge&amp;labelColor=0E121B&amp;logo=python&amp;logoColor=white" alt="Python 3.15+" /></a>
+    <a href="#android--desktop-player-player"><img src="https://img.shields.io/badge/Flutter-Linux_%26_Android-38E8B0?style=for-the-badge&amp;labelColor=0E121B&amp;logo=flutter&amp;logoColor=white" alt="Flutter Linux and Android" /></a>
+    <a href="https://github.com/Otterdays/calf-audio/commits/main"><img src="https://img.shields.io/github/last-commit/Otterdays/calf-audio?style=for-the-badge&amp;labelColor=0E121B&amp;color=5C7CFF" alt="Last Commit" /></a>
+    <a href="https://github.com/Otterdays/calf-audio/stargazers"><img src="https://img.shields.io/github/stars/Otterdays/calf-audio?style=for-the-badge&amp;labelColor=0E121B&amp;color=38E8B0&amp;logo=github&amp;logoColor=white" alt="GitHub Stars" /></a>
+  </p>
+
   <p>
     <a href="https://otterdays.github.io/calf-audio/">Project page</a> ·
     <a href="#install-and-launch">Install and launch</a> ·
